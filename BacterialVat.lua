@@ -16,7 +16,7 @@
 --  界面
 --     顶部页签：总览 / 机器 / 设置 / 帮助
 --     左侧：控制面板（状态摘要 + 按钮）与运行日志
---     右侧：输出仓列表（液位条 + 阈值刻度）、选中详情、液位趋势
+--     右侧：输出仓列表（液位条 + 阈值刻度）、选中详情、主机数据
 --     机器页：适配器接进来的 gt_machine 名称 + getSensorInformation 原文
 --
 --  预留量（阈值里的减项）
@@ -212,7 +212,7 @@ local painter = Painter.new(gpu, THEME)
 --=============================================================================
 local CFG_PATH = "/home/BacterialVat.cfg"
 local RESERVE_PER = 1001            -- 半满时配方产出倍率上限
-local VERSION = "v2.3-gui"
+local VERSION = "v2.5-gui"
 
 local S = {
   -- 业务参数
@@ -246,7 +246,8 @@ local S = {
   top    = 1,
   sfield = 1,
   edit   = nil,
-  hist   = { max = 120, data = {} },   -- data[addr] = 每秒一个的液位占比
+  bind   = {},             -- [转运器 addr] = 主机 addr
+  machineCache = {},       -- [主机 addr] = { lines = {...}, at = 时间 }
   dirty  = true,
   loop   = true,
 }
@@ -267,8 +268,10 @@ local DICT = {
     p_vats       = "输出仓列表",
     p_machines   = "机器信息",
     p_detail     = "选中详情",
-    p_chart      = "液位趋势",
-    chart_wait   = "采样中…（每秒一个点）",
+    p_machine    = "主机数据",
+    mach_unbound = "未绑定",
+    mach_linked  = "→",
+    mach_bind_hint = "未绑定主机：到「机器」页选中培养缸，按 ←/→ 选转运器",
     p_log        = "运行日志",
 
     lbl_state    = "状态",
@@ -312,7 +315,7 @@ local DICT = {
 
     empty_hint   = "没有检测到转运器，点「重扫设备」或按 R。",
     learn_none   = "学习中",
-    mach_hint    = "[R] 刷新 · ↑↓ 选择 · 回车 接管/放行 · Tab 切页",
+    mach_hint    = "[R] 刷新 · ↑↓ 选择 · ←→ 绑定转运器 · 回车 接管 · E 导出",
     mach_none    = "没有检测到 gt_machine：把适配器贴在培养缸主机上，再接进 OC 网络",
     mach_nosensor = "(这台机器没有 getSensorInformation)",
 
@@ -346,6 +349,11 @@ local DICT = {
     manage_on      = "已由本程序接管",
     manage_off     = "已移出本程序控制",
     mach_manage    = "接管",
+    log_export     = "已导出传感器文本：%s",
+    log_export_fail = "导出失败：没有可写的文件系统",
+    log_bind       = "转运器 %s 已绑定到 %s",
+    log_unbind     = "%s 已解除与转运器的绑定",
+    log_no_transposer = "还没有转运器，没法绑定",
     log_noside     = "转运器 %s 缺少输出仓或接口，已跳过",
     log_multi      = "%d 台转运器附近有多个 GT 仓，已取容量最大的一侧",
     log_redstone   = "红石端口已连接",
@@ -363,8 +371,10 @@ local DICT = {
     p_vats       = "Output hatches",
     p_machines   = "Machines",
     p_detail     = "Selected",
-    p_chart      = "Fill trend",
-    chart_wait   = "sampling... (one point per second)",
+    p_machine    = "Machine data",
+    mach_unbound = "unbound",
+    mach_linked  = "->",
+    mach_bind_hint = "No machine bound: open Machines, pick the vat, use left/right to link a hatch",
     p_log        = "Log",
 
     lbl_state    = "State",
@@ -408,7 +418,7 @@ local DICT = {
 
     empty_hint   = "No transposer detected. Press R to rescan.",
     learn_none   = "learning",
-    mach_hint    = "[R] refresh - up/down select - enter toggle - Tab pages",
+    mach_hint    = "[R] refresh - up/down select - left/right link - enter toggle - E export",
     mach_none    = "No gt_machine: attach an adapter to the vat controller and wire it into OC",
     mach_nosensor = "(no getSensorInformation on this machine)",
 
@@ -442,6 +452,11 @@ local DICT = {
     manage_on      = "now managed",
     manage_off     = "no longer managed",
     mach_manage    = "Managed",
+    log_export     = "sensor text exported: %s",
+    log_export_fail = "export failed: no writable filesystem",
+    log_bind       = "%s linked to %s",
+    log_unbind     = "%s unlinked",
+    log_no_transposer = "no transposer to link",
     log_noside     = "transposer %s has no hatch/interface side",
     log_multi      = "%d transposer(s) see several GT hatches, took the largest",
     log_redstone   = "redstone port attached",
@@ -506,6 +521,7 @@ end
 local say    -- 前置声明，detect / moveFluid 里要用
 local relayout
 local invalidate
+local sensorLines
 
 --=============================================================================
 -- 配置存取
@@ -521,6 +537,7 @@ local function saveConfig()
       recipe_out = S.recipe_out,
       interval = S.interval,
       reserve_mode = S.reserve_mode,
+      bind = S.bind,
     }))
     file:close()
   end)
@@ -541,6 +558,9 @@ local function loadConfig()
     if type(cfg.interval) == "number" then S.interval = math.floor(clamp(cfg.interval, 1, 600)) end
     if cfg.reserve_mode == "auto" or cfg.reserve_mode == "manual" then
       S.reserve_mode = cfg.reserve_mode
+    end
+    if type(cfg.bind) == "table" then
+      S.bind = cfg.bind
     end
   end)
 end
@@ -568,8 +588,85 @@ local function isManaged(proxy)
   return not (address and S.unmanaged[address])
 end
 
+local function machineProxyByAddr(addr)
+  if not addr then return nil end
+  for _, proxy in ipairs(S.machines) do
+    if proxyAddress(proxy) == addr then return proxy end
+  end
+  return nil
+end
+
+local function machineNameByAddr(addr)
+  local proxy = machineProxyByAddr(addr)
+  if proxy then return machineName(proxy) or shortAddr(addr) end
+  return shortAddr(addr)
+end
+
+local function transposerByAddr(addr)
+  for _, tp in ipairs(S.transposers) do
+    if tp.addr == addr then return tp end
+  end
+  return nil
+end
+
+--- 这台机器现在绑给了哪个转运器
+local function boundTransposer(machineAddr)
+  for tpAddr, bound in pairs(S.bind) do
+    if bound == machineAddr then return transposerByAddr(tpAddr) end
+  end
+  return nil
+end
+
+--- 机器页：给这台机器换绑转运器（循环：未绑定 → #1 → #2 …）
+local function cycleBind(machineAddr, delta)
+  if not machineAddr then return end
+
+  local choices = { false }
+  for _, tp in ipairs(S.transposers) do choices[#choices + 1] = tp.addr end
+  if #choices == 1 then
+    say(t("log_no_transposer"))
+    return
+  end
+
+  local current = 1
+  local bound = boundTransposer(machineAddr)
+  if bound then
+    for index, choice in ipairs(choices) do
+      if choice == bound.addr then current = index end
+    end
+  end
+  current = ((current - 1 + delta) % #choices) + 1
+
+  local stale = {}
+  for tpAddr, boundAddr in pairs(S.bind) do
+    if boundAddr == machineAddr then stale[#stale + 1] = tpAddr end
+  end
+  for _, tpAddr in ipairs(stale) do S.bind[tpAddr] = nil end
+
+  local target = choices[current]
+  if target then
+    S.bind[target] = machineAddr
+    say(tf("log_bind", shortAddr(target), machineNameByAddr(machineAddr)))
+  else
+    say(tf("log_unbind", machineNameByAddr(machineAddr)))
+  end
+  saveConfig()
+  S.dirty = true
+end
+
+--- 刷新某台机器的传感器缓存（主机数据面板用）
+local function refreshMachineCache(addr, at)
+  if not addr then return end
+  local proxy = machineProxyByAddr(addr)
+  if not proxy then
+    S.machineCache[addr] = { lines = {}, at = at or 0 }
+    return
+  end
+  S.machineCache[addr] = { lines = sensorLines(proxy), at = at or 0 }
+end
+
 --- 把 getSensorInformation 的返回值（字符串或字符串数组）统一成行，并去掉颜色码
-local function sensorLines(proxy)
+function sensorLines(proxy)
   local out = {}
   local ok, info = pcall(proxy.getSensorInformation)
   if not ok or info == nil then return out end
@@ -635,10 +732,13 @@ function refreshMachines()
     local managed = isManaged(proxy)
 
     starts[index] = #out + 1
+    local bound = boundTransposer(address)
     out[#out + 1] = {
-      text = string.format("%s #%d  %s%s",
+      text = string.format("%s #%d  %s%s  %s %s",
           managed and "[x]" or "[ ]", index, name or "gt_machine",
-          address and ("  " .. shortAddr(address)) or ""),
+          address and ("  " .. shortAddr(address)) or "",
+          t("mach_linked"),
+          bound and shortAddr(bound.addr) or "-"),
       role = managed and "accent" or "muted",
       header = index,
     }
@@ -742,12 +842,20 @@ local function detect()
   S.sel = clamp(S.sel, 1, math.max(1, #S.transposers))
   S.top = 1
 
-  -- 只保留还在的转运器的历史，避免换设备后内存里留垃圾
-  local alive = {}
-  for _, tp in ipairs(S.transposers) do alive[tp.addr] = true end
-  for addr in pairs(S.hist.data) do
-    if not alive[addr] then S.hist.data[addr] = nil end
+  -- 清理失效绑定：转运器或主机已经不在了就丢掉
+  local machineSet = {}
+  for _, proxy in ipairs(S.machines) do
+    local addr = proxyAddress(proxy)
+    if addr then machineSet[addr] = true end
   end
+  local drop = {}
+  for tpAddr, machineAddr in pairs(S.bind) do
+    if not transposerByAddr(tpAddr) or not machineSet[machineAddr] then
+      drop[#drop + 1] = tpAddr
+    end
+  end
+  for _, tpAddr in ipairs(drop) do S.bind[tpAddr] = nil end
+  S.machineCache = {}
 
   refreshMachines()
   S.dirty = true
@@ -897,7 +1005,7 @@ function relayout(width, height)
 
   if S.page ~= "overview" then
     LAYOUT.control, LAYOUT.log, LAYOUT.vats = nil, nil, nil
-    LAYOUT.detail, LAYOUT.chart = nil, nil
+    LAYOUT.detail, LAYOUT.machine = nil, nil
     return
   end
 
@@ -906,7 +1014,7 @@ function relayout(width, height)
   -- 小屏：只放列表 + 日志
   if H < 20 or W < 60 then
     local listH = clamp(bodyH - 7, 5, bodyH)
-    LAYOUT.control, LAYOUT.detail, LAYOUT.chart = nil, nil, nil
+    LAYOUT.control, LAYOUT.detail, LAYOUT.machine = nil, nil, nil
     LAYOUT.vats = rect(1, bodyY, W, listH)
     LAYOUT.log = rect(1, bodyY + listH + 1, W, math.max(3, bodyH - listH - 1))
     return
@@ -925,22 +1033,22 @@ function relayout(width, height)
   LAYOUT.control = rect(1, bodyY, leftW, controlH)
   LAYOUT.log = rect(1, bodyY + controlH + 1, leftW, logH)
 
-  -- 右侧：列表 / 详情 / 趋势
+  -- 右侧：列表 / 详情 / 主机数据
   local detailH = 5
   local vatsNeed = clamp(3 + math.max(1, count), 8, bodyH - detailH - 1)
-  local chartH = 0
+  local machineH = 0
   local remain = bodyH - vatsNeed - detailH - 2
-  if remain >= 5 then chartH = math.min(remain, 24) end
+  if remain >= 6 then machineH = math.min(remain, 18) end
 
-  local vatsH = chartH > 0 and (bodyH - detailH - 2 - chartH) or (bodyH - detailH - 1)
+  local vatsH = machineH > 0 and (bodyH - detailH - 2 - machineH) or (bodyH - detailH - 1)
   if vatsH < 6 then vatsH = 6 end
 
   LAYOUT.vats = rect(rightX, bodyY, rightW, vatsH)
   LAYOUT.detail = rect(rightX, bodyY + vatsH + 1, rightW, detailH)
-  if chartH > 0 then
-    LAYOUT.chart = rect(rightX, bodyY + vatsH + detailH + 2, rightW, chartH)
+  if machineH > 0 then
+    LAYOUT.machine = rect(rightX, bodyY + vatsH + detailH + 2, rightW, machineH)
   else
-    LAYOUT.chart = nil
+    LAYOUT.machine = nil
   end
 end
 
@@ -1322,110 +1430,57 @@ local function detailComponent(p)
 end
 
 --=============================================================================
--- 组件：液位趋势（每列一个采样，最新的贴右边，往左是历史）
+-- 组件：主机数据（选中输出仓绑定的那台培养缸的传感器文本）
 --=============================================================================
-local function chartComponent(p)
-  local box = LAYOUT.chart
-  if not box or box.w < 20 or box.h < 5 then return nil end
+local function machineDataComponent(p)
+  local box = LAYOUT.machine
+  if not box or box.w < 24 or box.h < 5 then return nil end
 
-  local function history()
-    local tp = S.transposers[S.sel]
-    if not tp then return {} end
-    return S.hist.data[tp.addr] or {}
-  end
+  local tp = S.transposers[S.sel]
+  local machineAddr = tp and S.bind[tp.addr] or nil
 
   local function fingerprint()
-    local values = history()
-    local last = values[#values] or 0
+    local entry = machineAddr and S.machineCache[machineAddr] or nil
+    local lines = entry and entry.lines or {}
     return table.concat({
-      S.lang, box.w, box.h, S.sel,
-      string.format("%.3f", last), tostring(#values),
+      S.lang, box.w, box.h, S.sel, tostring(machineAddr),
+      tostring(#lines), lines[1] or "", tostring(entry and entry.at or 0),
     }, "\x1f")
   end
 
   local function draw()
-    local tp = S.transposers[S.sel]
-    local values = history()
-    local innerX = box.x + 2
-    local innerW = box.w - 4
-    local innerY = box.y + 1
-    local innerH = box.h - 2
-    if innerW < 2 or innerH < 1 then return end
-
-    -- 自适应纵轴：围着数据取一段窗口。0~100% 全量程下，48%~52% 这段只有半行高，看不出东西
-    local lo, hi = 0, 100
-    if #values > 0 then
-      local minValue, maxValue = 100, 0
-      for _, value in ipairs(values) do
-        local pct = value * 100
-        if pct < minValue then minValue = pct end
-        if pct > maxValue then maxValue = pct end
-      end
-      local span = math.max(maxValue - minValue, 10)   -- 至少 10 个百分点，免得小波动像过山车
-      local mid = (minValue + maxValue) / 2
-      lo = mid - span / 2 - 4
-      hi = mid + span / 2 + 4
-      local need = 20 - (hi - lo)                     -- 至少 20 个点的量程
-      if need > 0 then
-        lo = lo - need / 2
-        hi = hi + need / 2
-      end
-      if lo < 0 then
-        hi = hi - lo
-        lo = 0
-      end
-      if hi > 100 then
-        lo = lo - (hi - 100)
-        hi = 100
-      end
-      lo = math.max(0, lo)
-      hi = math.min(100, hi)
-    end
-
-    local function rowOf(pct)
-      local ratio = (pct - lo) / (hi - lo)
-      if ratio < 0 then ratio = 0 end
-      if ratio > 1 then ratio = 1 end
-      return math.floor(ratio * innerH + 0.5)
-    end
-
-    local head = t("p_chart")
+    local head = t("p_machine")
     if tp then
-      local current = (tp.cap > 0) and (tp.amount / tp.cap * 100) or 0
-      head = string.format("%s  %s  %.1f%%  %s %.1f%%  %d-%d%%",
-          head, shortAddr(tp.addr), current, t("lbl_target"), S.target_pct,
-          math.floor(lo + 0.5), math.floor(hi + 0.5))
+      head = string.format("%s  %s → %s", head, shortAddr(tp.addr),
+          machineAddr and machineNameByAddr(machineAddr) or t("mach_unbound"))
     end
     p:panel(box, head)
 
-    if #values == 0 then
-      p:text(innerX, innerY + math.floor(innerH / 2), t("chart_wait"), "muted", "surface", innerW)
+    local innerX = box.x + 2
+    local innerW = box.w - 4
+    local y = box.y + 1
+    local bottom = box.y + box.h - 2
+
+    if not machineAddr then
+      p:text(innerX, y, t("mach_bind_hint"), "warning", "surface", innerW)
       return
     end
 
-    -- 目标刻度线：整行虚线，先画，柱子再盖上去
-    local targetY = innerY + innerH - rowOf(S.target_pct)
-    for offset = 0, innerW - 1, 2 do
-      p:text(innerX + offset, targetY, "·", "muted", "surface", 1)
+    local entry = S.machineCache[machineAddr]
+    local lines = entry and entry.lines or {}
+    if #lines == 0 then
+      p:text(innerX, y, t("mach_nosensor"), "muted", "surface", innerW)
+      return
     end
 
-    -- 最新的贴右边画，历史往左排；不足一屏时左边空着，一眼能看出「刚开始」
-    local shown = math.min(#values, innerW)
-    local first = #values - shown + 1
-    for index = 0, shown - 1 do
-      local value = values[first + index]
-      local height = rowOf(value * 100)
-      local delta = math.abs(value * 100 - S.target_pct)
-      local role = (delta <= 1.58) and "barOk"
-          or ((delta <= 6) and "barWarn" or "barDanger")
-      local x = innerX + innerW - shown + index
-      for row = 1, height do
-        p:fill(rect(x, innerY + innerH - row, 1, 1), role)
-      end
+    for _, line in ipairs(lines) do
+      if y > bottom then break end
+      p:text(innerX, y, line, "text", "surface", innerW)
+      y = y + 1
     end
   end
 
-  return { key = "chart", rect = box, fingerprint = fingerprint, draw = draw }
+  return { key = "machinedata", rect = box, fingerprint = fingerprint, draw = draw }
 end
 
 --=============================================================================
@@ -1665,10 +1720,10 @@ local HELP = {
     "    面板上的「允许工作」关掉，退出时再打开。不想被它管的机器在这页按回车放行。",
     "  · 网络里如果还有别的 GT 机器，记得在机器页把它们放行，否则会被一起开关。",
     "",
-    "【趋势图】",
-    "  · 每秒给每台输出仓记一个液位点，选中的那台画在右下角：最新在最右，往左是历史。",
-    "  · 柱子高=液位高；颜色看离目标多远：绿=±1.58% 内，黄=±6% 内，红=更远。",
-    "  · 横虚线是目标%，纵轴会自适应（标题右边那组数就是当前量程），所以小波动也看得清。",
+    "【主机数据】",
+    "  · 右下角显示「选中那台输出仓」绑定的培养缸的传感器原文（getSensorInformation）。",
+    "  · 绑定方法：切到「机器」页，↑↓ 选中培养缸，←/→ 挑转运器；绑定会存进 cfg，重启还在。",
+    "  · 没绑定时这里显示提示；机器不报传感器内容时会写明。",
     "",
     "【操作】",
     "  · 点行选中、点按钮执行；Tab 切页 / ↑↓ 选行 / 空格 暂停 / Q 退出。",
@@ -1701,10 +1756,11 @@ local HELP = {
     "  work-allowed flag off, and quitting turns it back on. Press enter on a",
     "  machine here to leave it alone. Release any other GT machine on the net.",
     "",
-    "Trend chart",
-    "  one point per second per hatch; the selected one is drawn newest-on-the-right.",
-    "  bar height = fill; colour = distance to target (green within 1.58%).",
-    "  the dashed row is the target, and the y axis auto-scales (range shown in title).",
+    "Machine data",
+    "  the bottom-right panel shows the sensor text of the vat controller",
+    "  bound to the selected output hatch.",
+    "  to bind: open Machines, select the vat with up/down, pick a hatch with",
+    "  left/right. the binding is saved in the config.",
     "",
     "Keys",
     "  tab pages / up-down select / space pause / R rescan / Q quit.",
@@ -1757,7 +1813,7 @@ local function buildComponents()
     if LAYOUT.control then list[#list + 1] = controlComponent(painter) end
     if LAYOUT.vats then list[#list + 1] = vatsComponent(painter) end
     if LAYOUT.detail then list[#list + 1] = detailComponent(painter) end
-    if LAYOUT.chart then list[#list + 1] = chartComponent(painter) end
+    if LAYOUT.machine then list[#list + 1] = machineDataComponent(painter) end
     if LAYOUT.log then list[#list + 1] = logComponent(painter) end
   end
 
@@ -1952,6 +2008,12 @@ local function selectMachine(index)
   S.dirty = true
 end
 
+local function selectedMachineAddr()
+  local proxy = S.machines[S.msel]
+  if proxy then return proxyAddress(proxy) end
+  return nil
+end
+
 --- 机器页：把某台加入 / 移出「由本程序开关」的名单
 local function toggleManaged(index)
   local proxy = S.machines[index]
@@ -1965,6 +2027,46 @@ local function toggleManaged(index)
   say(tf("log_manage", machineLabel(index),
       S.unmanaged[address] and t("manage_off") or t("manage_on")))
   S.dirty = true
+end
+
+--- 机器页：把每台机器 + 转运器的信息导出成文本，方便贴给作者看
+local function exportSensors()
+  local lines = {}
+  local function put(text) lines[#lines + 1] = text end
+
+  put(string.format("# BacterialVat %s sensor dump", VERSION))
+  put("# " .. os.date("%Y-%m-%d %H:%M:%S"))
+  put("")
+  put(string.format("machines = %d", #S.machines))
+  for index, proxy in ipairs(S.machines) do
+    put(string.format("[%d] %s  %s  managed=%s", index,
+        machineName(proxy) or "?",
+        proxyAddress(proxy) or "?",
+        tostring(isManaged(proxy))))
+    local info = sensorLines(proxy)
+    if #info == 0 then
+      put("    <no getSensorInformation>")
+    else
+      for _, line in ipairs(info) do put("    " .. line) end
+    end
+  end
+
+  put("")
+  put(string.format("transposers = %d", #S.transposers))
+  for index, tp in ipairs(S.transposers) do
+    put(string.format("[%d] %s in=%s out=%s cap=%d amount=%d thr=%d jump=%d",
+        index, tp.addr, tostring(tp.in_side), tostring(tp.out_side),
+        tp.cap, tp.amount, tp.threshold, tp.jump or 0))
+  end
+
+  local path = "/home/BacterialVat-sensors.txt"
+  local ok = pcall(function()
+    local file = io.open(path, "w")
+    if not file then error("no filesystem") end
+    file:write(table.concat(lines, "\n") .. "\n")
+    file:close()
+  end)
+  say(ok and tf("log_export", path) or t("log_export_fail"))
 end
 
 local function onTouch(x, y)
@@ -1981,7 +2083,7 @@ local function onTouch(x, y)
     S.sel = act.index
     invalidate("vats")
     invalidate("detail")
-    invalidate("chart")
+    invalidate("machinedata")
   elseif act.type == "field" then
     local field = FIELDS[act.index]
     if S.edit and S.edit.field == act.index then
@@ -2076,6 +2178,14 @@ local function onKey(code, ch)
       selectMachine(S.msel - 1)
     elseif code == KEY.down then
       selectMachine(S.msel + 1)
+    elseif code == KEY.left then
+      cycleBind(selectedMachineAddr(), -1)
+      refreshMachines()
+      invalidate(nil)
+    elseif code == KEY.right then
+      cycleBind(selectedMachineAddr(), 1)
+      refreshMachines()
+      invalidate(nil)
     elseif code == KEY.enter or ch == " " then
       toggleManaged(S.msel)
     elseif code == KEY.pgup then
@@ -2086,6 +2196,8 @@ local function onKey(code, ch)
       S.dirty = true
     elseif ch == "r" or ch == "R" then
       refreshMachines()
+    elseif ch == "e" or ch == "E" then
+      exportSensors()
     elseif ch == "s" or ch == "S" then
       goPage("settings")
     end
@@ -2150,22 +2262,8 @@ local function onKey(code, ch)
 end
 
 --=============================================================================
--- 趋势采样 / 主循环
+-- 主循环
 --=============================================================================
---- 每秒给每台都记一个点，切换机器时历史还在，不用重新攒
-local function sample()
-  local hist = S.hist
-  for _, tp in ipairs(S.transposers) do
-    local values = hist.data[tp.addr]
-    if not values then
-      values = {}
-      hist.data[tp.addr] = values
-    end
-    values[#values + 1] = (tp.cap > 0) and (tp.amount / tp.cap) or 0
-    while #values > hist.max do table.remove(values, 1) end
-  end
-end
-
 local function setupScreen()
   W, H = gpu.getResolution()
   ORIG_W, ORIG_H = W, H
@@ -2187,6 +2285,10 @@ local function main()
   detect()
   refreshLevels()
   applyMachines(isActive())
+  -- 预读一次已绑定主机的传感器，进总览就有内容
+  for _, machineAddr in pairs(S.bind) do
+    refreshMachineCache(machineAddr)
+  end
   relayout(W, H)
 
   local nextTick = computer.uptime() + 0.5
@@ -2229,17 +2331,22 @@ local function main()
         moveFluid(nil)
       else
         refreshLevels()
-        sample()
       end
       nextTick = now + S.interval
       S.dirty = true
     elseif now >= nextUi then
       refreshLevels()
-      sample()
       -- 机器页停在上面时每 5 秒重读一次传感器文本
       if S.page == "machines" and now >= nextMachine then
         refreshMachines()
         nextMachine = now + 5
+      end
+      -- 总览页：把选中那台绑定主机的传感器刷新一下（2 秒）
+      if S.page == "overview" and now >= nextMachine then
+        local tp = S.transposers[S.sel]
+        local addr = tp and S.bind[tp.addr]
+        if addr then refreshMachineCache(addr, now) end
+        nextMachine = now + 2
       end
       nextUi = now + 1
       S.dirty = true
