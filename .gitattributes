@@ -1,0 +1,5 @@
+# 统一按 LF 存盘：Windows 上 VS Code 默认可能写成 CRLF，OC 里虽然能跑，
+# 但 installer 的字节校验和 diff 都会变难看
+* text=auto eol=lf
+*.lua text eol=lf
+*.md  text eol=lf

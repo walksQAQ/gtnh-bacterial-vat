@@ -1,0 +1,2293 @@
+--=============================================================================
+--  BacterialVat.lua  ·  细菌培养缸 OC 控制台（GUI 版）
+--
+--  逻辑来自 GTNH 中文维基「细菌培养缸 / 自动化 / 使用OC控制」的原版脚本：
+--      https://gtnh.huijiwiki.com/wiki/细菌培养缸
+--  界面风格参考「净化水线 / 净化水自动化总控」的 OC 前端：
+--      https://gtnh.huijiwiki.com/wiki/指南:净化水线/净化水自动化总控
+--      https://github.com/Mason-Source/GTNH-OC-PurifyWater
+--      （Painter 语义色 / 组件 / 保留式增量渲染 / 触摸命中 / 键盘路由）
+--
+--  原版是 print + thread + 启动时 io.read 输参数的控制台脚本。
+--  本版改成可点击、可切页、可改参数并自动存盘的图形界面，业务逻辑不变：
+--      转运器一侧贴输出仓（gt.blockmachines），另一侧贴 ME 二合一接口
+--      （tile.fluid_interface）；每「检测间隔」读一次液位，超过阈值转走多余部分。
+--
+--  界面
+--     顶部页签：总览 / 机器 / 设置 / 帮助
+--     左侧：控制面板（状态摘要 + 按钮）与运行日志
+--     右侧：输出仓列表（液位条 + 阈值刻度）、选中详情、液位趋势
+--     机器页：适配器接进来的 gt_machine 名称 + getSensorInformation 原文
+--
+--  预留量（阈值里的减项）
+--     默认「自动」：液位每涨一次就是出一批货，涨幅即该批实际产量，
+--     取最近 8 次的最大值当预留。设置页可切回「手动 = 配方产出 × 1001」。
+--
+--  操作
+--     鼠标：点页签、点行选中、点按钮（屏幕支持触摸时才有 touch 事件）
+--     键盘：Tab 切页  ↑↓ 选行  PgUp/PgDn 翻页  空格 暂停  A 全部转运
+--           回车 单台转运 / 编辑  R 重扫  C 清日志  Q 退出
+--
+--  安装
+--     保存为 /home/BacterialVat.lua，执行 BacterialVat
+--     （或用 pastebin put BacterialVat.lua 后 pastebin run <id>）
+--     建议 T3 屏幕（160x50）；80x25 也能用，趋势图会矮一些。
+--     参数存在 /home/BacterialVat.cfg，删掉即恢复默认。
+--=============================================================================
+
+local component = require("component")
+local event     = require("event")
+local computer  = require("computer")
+local unicode   = require("unicode")
+
+local ok_term, term = pcall(require, "term")
+
+local ok_ser, serialization = pcall(require, "serialization")
+
+local gpu = component.gpu
+if not gpu then
+  error("没有找到显卡/屏幕组件：请先给电脑装上 T3 显卡和屏幕")
+end
+
+--=============================================================================
+-- 主题
+--=============================================================================
+local THEME = {
+  id = "dark",
+  color = {
+    canvas       = 0x0d1117,
+    surface      = 0x111827,
+    surfaceAlt   = 0x17203a,
+    menu         = 0x0b1220,
+    text         = 0xe5e7eb,
+    muted        = 0x94a3b8,
+    accent       = 0x38bdf8,
+    success      = 0x22c55e,
+    warning      = 0xf59e0b,
+    danger       = 0xef4444,
+    disabled     = 0x64748b,
+    border       = 0x1e3a8a,
+    chip         = 0x1e293b,
+    chipActive   = 0x334155,
+    cellSelected = 0x2b3f57,
+    barTrack     = 0x1e293b,
+    barOk        = 0x22c55e,
+    barWarn      = 0xf59e0b,
+    barDanger    = 0xef4444,
+    barMark      = 0xcbd5e1,
+  },
+}
+
+local W, H = gpu.getResolution()
+local ORIG_W, ORIG_H = W, H
+
+--=============================================================================
+-- Painter：OC GPU 的安全绘制边界
+--=============================================================================
+local Painter = {}
+Painter.__index = Painter
+
+function Painter.new(gpu_, theme)
+  return setmetatable({ gpu = gpu_, theme = theme, fg = nil, bg = nil }, Painter)
+end
+
+function Painter:color(role, fallback)
+  local colors = self.theme.color
+  local value = colors[role]
+  if type(value) == "number" then return value end
+  if type(value) == "string" then return colors[value] or colors[fallback or "text"] end
+  return colors[fallback or "text"] or 0xffffff
+end
+
+function Painter:setForeground(role)
+  local color = self:color(role, "text")
+  if color ~= self.fg then
+    self.gpu.setForeground(color)
+    self.fg = color
+  end
+end
+
+function Painter:setBackground(role)
+  local color = self:color(role, "canvas")
+  if color ~= self.bg then
+    self.gpu.setBackground(color)
+    self.bg = color
+  end
+end
+
+--- 裁剪到屏幕内再填，避免 gpu.fill 越界报错
+function Painter:fill(box, role)
+  if not box then return end
+  local x1 = math.max(1, box.x)
+  local y1 = math.max(1, box.y)
+  local x2 = math.min(W, box.x + box.w - 1)
+  local y2 = math.min(H, box.y + box.h - 1)
+  if x2 < x1 or y2 < y1 then return end
+  self:setBackground(role or "canvas")
+  self.gpu.fill(x1, y1, x2 - x1 + 1, y2 - y1 + 1, " ")
+end
+
+function Painter:clear(box)
+  self:fill(box, "canvas")
+end
+
+function Painter:measure(text)
+  return unicode.wlen(tostring(text or ""))
+end
+
+--- 按显示宽度截断并加省略号（中文占两列，直接 string.sub 会错位）
+function Painter:truncate(text, width)
+  text = tostring(text or "")
+  if width <= 0 then return "" end
+  if unicode.wlen(text) <= width then return text end
+
+  local out = ""
+  for index = 1, unicode.len(text) do
+    local char = unicode.sub(text, index, index)
+    if unicode.wlen(out .. char) > width - 1 then break end
+    out = out .. char
+  end
+  return out .. "…"
+end
+
+function Painter:text(x, y, text, foreground, background, width)
+  if y < 1 or y > H or x < 1 or x > W then return end
+  text = tostring(text or "")
+  if width then text = self:truncate(text, width) end
+  if text == "" then return end
+  if x + self:measure(text) - 1 > W then text = self:truncate(text, W - x + 1) end
+  if text == "" then return end
+  self:setForeground(foreground or "text")
+  self:setBackground(background or "canvas")
+  self.gpu.set(x, y, text)
+end
+
+function Painter:textRight(x, y, width, text, foreground, background)
+  local value = tostring(text or "")
+  if self:measure(value) > width then value = self:truncate(value, width) end
+  local offset = width - self:measure(value)
+  if offset < 0 then offset = 0 end
+  self:text(x + offset, y, value, foreground, background)
+end
+
+--- 面板：┌─ 标题 ─┐ 边框，参考净化水厂总控的面板画法
+function Painter:panel(box, title)
+  if box.w < 2 or box.h < 2 then return end
+  self:fill(box, "surface")
+  self:setForeground("border")
+  self:setBackground("surface")
+  self.gpu.set(box.x, box.y, "┌" .. string.rep("─", box.w - 2) .. "┐")
+  if box.h > 2 then
+    self.gpu.fill(box.x, box.y + 1, 1, box.h - 2, "│")
+    self.gpu.fill(box.x + box.w - 1, box.y + 1, 1, box.h - 2, "│")
+  end
+  self.gpu.set(box.x, box.y + box.h - 1, "└" .. string.rep("─", box.w - 2) .. "┘")
+  if title and box.w > 8 and box.h > 2 then
+    self:text(box.x + 2, box.y, " " .. title .. " ", "accent", "surface", box.w - 4)
+  end
+end
+
+--- 单行进度条
+function Painter:bar(box, ratio, fillRole, trackRole)
+  ratio = math.max(0, math.min(1, tonumber(ratio) or 0))
+  local filled = math.floor(box.w * ratio)
+  self:fill(box, trackRole or "barTrack")
+  if filled > 0 then
+    self:fill({ x = box.x, y = box.y, w = filled, h = box.h }, fillRole or "barOk")
+  end
+end
+
+function Painter:button(box, text, active, disabled, fgRole, bgRole)
+  local bg = disabled and "chip" or (active and "chipActive" or (bgRole or "chip"))
+  self:fill(box, bg)
+  local fg = disabled and "disabled" or (fgRole or (active and "accent" or "text"))
+  local pad = math.max(0, math.floor((box.w - self:measure(text)) / 2))
+  self:text(box.x + pad, box.y, text, fg, bg, box.w - pad)
+end
+
+local painter = Painter.new(gpu, THEME)
+
+--=============================================================================
+-- 全局状态
+--=============================================================================
+local CFG_PATH = "/home/BacterialVat.cfg"
+local RESERVE_PER = 1001            -- 半满时配方产出倍率上限
+local VERSION = "v2.3-gui"
+
+local S = {
+  -- 业务参数
+  target_pct   = 50.0,
+  recipe_out   = 4,
+  interval     = 15,
+  reserve_mode = "auto",       -- auto：按实测跳变；manual：配方产出 × 1001
+  running      = true,
+  rs_ok        = true,
+  applied      = nil,
+  redstone     = nil,
+
+  -- 设备
+  transposers = {},
+  machines    = {},
+  machineAddr = {},
+  logs        = {},
+  totals      = { last = 0, sum = 0, ticks = 0 },
+
+  -- 机器页
+  machineLines = {},
+  machineStarts = {},
+  mtop         = 1,
+  msel         = 1,
+  unmanaged    = {},     -- [address] = true 表示这台不归本程序开关
+
+  -- 界面
+  lang   = "zh",
+  page   = "overview",
+  sel    = 1,
+  top    = 1,
+  sfield = 1,
+  edit   = nil,
+  hist   = { max = 120, data = {} },   -- data[addr] = 每秒一个的液位占比
+  dirty  = true,
+  loop   = true,
+}
+
+--=============================================================================
+-- 文案
+--=============================================================================
+local DICT = {
+  zh = {
+    app_title    = "培养缸总控",
+    tab_overview = "总览",
+    tab_machines = "机器",
+    tab_settings = "设置",
+    tab_help     = "帮助",
+    hint_tabs    = "Tab 切页 · Q 退出",
+
+    p_control    = "控制面板",
+    p_vats       = "输出仓列表",
+    p_machines   = "机器信息",
+    p_detail     = "选中详情",
+    p_chart      = "液位趋势",
+    chart_wait   = "采样中…（每秒一个点）",
+    p_log        = "运行日志",
+
+    lbl_state    = "状态",
+    lbl_redstone = "红石",
+    lbl_target   = "目标",
+    lbl_interval = "间隔",
+    lbl_reserve  = "预留",
+    lbl_total    = "累计",
+
+    st_run       = "运行中",
+    st_pause     = "已暂停",
+    st_rs        = "红石无信号",
+    rs_on        = "有信号",
+    rs_off       = "无信号",
+    rs_none      = "未连接",
+
+    btn_pause    = "暂停转运",
+    btn_resume   = "继续转运",
+    btn_move     = "立即转运",
+    btn_rescan   = "重扫设备",
+    btn_clear    = "清空日志",
+    btn_quit     = "退出程序",
+
+    hdr_no       = "序",
+    hdr_addr     = "转运器",
+    hdr_bar      = "输出仓液位",
+    hdr_bar_short = "液位",
+    hdr_pct      = "占比",
+    hdr_amt      = "存量/容量",
+    hdr_thr      = "阈值",
+    hdr_last     = "本次",
+
+    det_fluid    = "流体",
+    det_cap      = "容量",
+    det_thr      = "阈值",
+    det_amt      = "存量",
+    det_side     = "方向",
+    det_last     = "上次",
+    det_jump     = "实测",
+    det_none     = "列表为空：把转运器贴在输出仓与 ME 二合一接口之间，再按 R 重扫",
+
+    empty_hint   = "没有检测到转运器，点「重扫设备」或按 R。",
+    learn_none   = "学习中",
+    mach_hint    = "[R] 刷新 · ↑↓ 选择 · 回车 接管/放行 · Tab 切页",
+    mach_none    = "没有检测到 gt_machine：把适配器贴在培养缸主机上，再接进 OC 网络",
+    mach_nosensor = "(这台机器没有 getSensorInformation)",
+
+    set_head     = "参数设置",
+    set_target   = "目标半满 (%)",
+    set_recipe   = "配方产出 (L/次)",
+    set_reserve  = "预留方式",
+    reserve_auto = "自动（按实测跳变）",
+    reserve_manual = "手动（配方产出×1001）",
+    set_interval = "检测间隔 (s)",
+    set_lang     = "界面语言",
+    set_save     = "保存并返回",
+    set_reset    = "恢复默认",
+    set_note1    = "预留量 = 配方产出 × 1001",
+    set_note2    = "阈值 = 输出仓容量 × 目标% - 预留量",
+    set_edit     = "正在输入：数字键输入，回车确认，Esc 取消",
+    set_nav      = "↑↓ 选择   ←→ 调整   回车 编辑   Esc 返回",
+
+    help_title   = "帮助",
+    help_back    = "Esc 或点「总览」返回",
+
+    log_detect     = "扫描到 %d 台转运器 / %d 台 GT 机器",
+    log_none       = "未发现转运器，请检查连接后重扫",
+    log_move       = "转运 %s L（累计 %s L）",
+    log_pause      = "已暂停：机器停止工作并停止转运",
+    log_resume     = "恢复运行",
+    log_saved      = "参数已保存",
+    log_quit       = "已退出 · 已把 %d 台 GT 机器恢复为「允许工作」",
+    log_quit_none  = "已退出 · 没有连接 gt_machine（主机上没贴适配器？）",
+    log_manage     = "%s %s",
+    manage_on      = "已由本程序接管",
+    manage_off     = "已移出本程序控制",
+    mach_manage    = "接管",
+    log_noside     = "转运器 %s 缺少输出仓或接口，已跳过",
+    log_multi      = "%d 台转运器附近有多个 GT 仓，已取容量最大的一侧",
+    log_redstone   = "红石端口已连接",
+    log_noredstone = "未连接红石端口，红石控制关闭",
+  },
+  en = {
+    app_title    = "Bact. Vat",
+    tab_overview = "Overview",
+    tab_machines = "Machines",
+    tab_settings = "Setup",
+    tab_help     = "Help",
+    hint_tabs    = "Tab pages - Q quit",
+
+    p_control    = "Control",
+    p_vats       = "Output hatches",
+    p_machines   = "Machines",
+    p_detail     = "Selected",
+    p_chart      = "Fill trend",
+    chart_wait   = "sampling... (one point per second)",
+    p_log        = "Log",
+
+    lbl_state    = "State",
+    lbl_redstone = "Redstone",
+    lbl_target   = "Target",
+    lbl_interval = "Period",
+    lbl_reserve  = "Reserve",
+    lbl_total    = "Total",
+
+    st_run       = "RUNNING",
+    st_pause     = "PAUSED",
+    st_rs        = "NO SIGNAL",
+    rs_on        = "on",
+    rs_off       = "off",
+    rs_none      = "none",
+
+    btn_pause    = "Pause",
+    btn_resume   = "Resume",
+    btn_move     = "Move all",
+    btn_rescan   = "Rescan",
+    btn_clear    = "Clear log",
+    btn_quit     = "Quit",
+
+    hdr_no       = "#",
+    hdr_addr     = "Transposer",
+    hdr_bar      = "Hatch level",
+    hdr_bar_short = "Level",
+    hdr_pct      = "Fill",
+    hdr_amt      = "Amount/Cap",
+    hdr_thr      = "Thr",
+    hdr_last     = "Last",
+
+    det_fluid    = "Fluid",
+    det_cap      = "Cap",
+    det_thr      = "Thr",
+    det_amt      = "Level",
+    det_side     = "Sides",
+    det_last     = "Last",
+    det_jump     = "Observed",
+    det_none     = "Empty: attach a transposer between hatch and ME interface, then press R",
+
+    empty_hint   = "No transposer detected. Press R to rescan.",
+    learn_none   = "learning",
+    mach_hint    = "[R] refresh - up/down select - enter toggle - Tab pages",
+    mach_none    = "No gt_machine: attach an adapter to the vat controller and wire it into OC",
+    mach_nosensor = "(no getSensorInformation on this machine)",
+
+    set_head     = "Settings",
+    set_target   = "Target fill (%)",
+    set_recipe   = "Recipe out (L)",
+    set_reserve  = "Reserve mode",
+    reserve_auto = "auto (measured jumps)",
+    reserve_manual = "manual (recipe x 1001)",
+    set_interval = "Period (s)",
+    set_lang     = "Language",
+    set_save     = "Save and back",
+    set_reset    = "Defaults",
+    set_note1    = "reserve = recipe out x 1001",
+    set_note2    = "threshold = cap x target% - reserve",
+    set_edit     = "editing: digits, enter ok, esc cancel",
+    set_nav      = "up/down select  left/right adjust  enter edit  esc back",
+
+    help_title   = "Help",
+    help_back    = "Esc or click Overview",
+
+    log_detect     = "found %d transposers / %d GT machines",
+    log_none       = "no transposer found, press R after fixing",
+    log_move       = "moved %s L (total %s L)",
+    log_pause      = "paused: machines and transfer stopped",
+    log_resume     = "resumed",
+    log_saved      = "settings saved",
+    log_quit       = "bye - %d GT machine(s) set back to work-allowed",
+    log_quit_none  = "bye - no gt_machine connected (adapter missing?)",
+    log_manage     = "%s %s",
+    manage_on      = "now managed",
+    manage_off     = "no longer managed",
+    mach_manage    = "Managed",
+    log_noside     = "transposer %s has no hatch/interface side",
+    log_multi      = "%d transposer(s) see several GT hatches, took the largest",
+    log_redstone   = "redstone port attached",
+    log_noredstone = "no redstone port, control off",
+  },
+}
+
+local function t(key)
+  local dict = DICT[S.lang] or DICT.zh
+  local value = dict[key]
+  if value == nil then value = DICT.zh[key] end
+  return value
+end
+
+local function tf(key, ...)
+  local raw = t(key)
+  if type(raw) ~= "string" then return tostring(raw) end
+  local ok, out = pcall(string.format, raw, ...)
+  return ok and out or raw
+end
+
+--=============================================================================
+-- 小工具
+--=============================================================================
+local function fmt(n)
+  n = tonumber(n) or 0
+  local negative = n < 0
+  n = math.floor(math.abs(n) + 0.5)
+  local out = tostring(n):reverse():gsub("(%d%d%d)", "%1,"):reverse()
+  if out:sub(1, 1) == "," then out = out:sub(2) end
+  return (negative and "-" or "") .. out
+end
+
+local function compact(n)
+  n = tonumber(n) or 0
+  if n < 10000 then return fmt(n) end
+  if n < 1000000 then return string.format("%.1fK", n / 1000) end
+  if n < 1000000000 then return string.format("%.2fM", n / 1000000) end
+  return string.format("%.2fG", n / 1000000000)
+end
+
+local function shortAddr(addr)
+  addr = tostring(addr or "?")
+  if #addr > 8 then return addr:sub(-8) end
+  return addr
+end
+
+local function clamp(v, lo, hi)
+  if v < lo then return lo end
+  if v > hi then return hi end
+  return v
+end
+
+local function rect(x, y, w, h)
+  return { x = x, y = y, w = math.max(0, w), h = math.max(0, h) }
+end
+
+local function inside(box, x, y)
+  return x >= box.x and x < box.x + box.w and y >= box.y and y < box.y + box.h
+end
+
+local say    -- 前置声明，detect / moveFluid 里要用
+local relayout
+local invalidate
+
+--=============================================================================
+-- 配置存取
+--=============================================================================
+local function saveConfig()
+  if not ok_ser then return false end
+  return pcall(function()
+    local file = io.open(CFG_PATH, "w")
+    if not file then error("no filesystem") end
+    file:write(serialization.serialize({
+      lang = S.lang,
+      target_pct = S.target_pct,
+      recipe_out = S.recipe_out,
+      interval = S.interval,
+      reserve_mode = S.reserve_mode,
+    }))
+    file:close()
+  end)
+end
+
+local function loadConfig()
+  if not ok_ser then return end
+  pcall(function()
+    local file = io.open(CFG_PATH, "r")
+    if not file then return end
+    local data = file:read("*a")
+    file:close()
+    local ok, cfg = pcall(serialization.unserialize, data)
+    if not ok or type(cfg) ~= "table" then return end
+    if cfg.lang == "zh" or cfg.lang == "en" then S.lang = cfg.lang end
+    if type(cfg.target_pct) == "number" then S.target_pct = clamp(cfg.target_pct, 30, 70) end
+    if type(cfg.recipe_out) == "number" then S.recipe_out = clamp(cfg.recipe_out, 1, 99999) end
+    if type(cfg.interval) == "number" then S.interval = math.floor(clamp(cfg.interval, 1, 600)) end
+    if cfg.reserve_mode == "auto" or cfg.reserve_mode == "manual" then
+      S.reserve_mode = cfg.reserve_mode
+    end
+  end)
+end
+
+--=============================================================================
+-- 业务：设备扫描
+--=============================================================================
+local function machineName(proxy)
+  local ok, name = pcall(proxy.getName)
+  if ok and type(name) == "string" and name ~= "" then return name end
+  return nil
+end
+
+local function proxyAddress(proxy)
+  -- detect() 里登记过就直接用，取不到再问代理
+  if S.machineAddr and S.machineAddr[proxy] then return S.machineAddr[proxy] end
+  local ok, value = pcall(function() return proxy.address end)
+  if ok and type(value) == "string" then return value end
+  return nil
+end
+
+--- 这台机器是否归本程序开关（机器页可以逐台放行）
+local function isManaged(proxy)
+  local address = proxyAddress(proxy)
+  return not (address and S.unmanaged[address])
+end
+
+--- 把 getSensorInformation 的返回值（字符串或字符串数组）统一成行，并去掉颜色码
+local function sensorLines(proxy)
+  local out = {}
+  local ok, info = pcall(proxy.getSensorInformation)
+  if not ok or info == nil then return out end
+
+  local function push(value)
+    out[#out + 1] = tostring(value):gsub("§.", "")
+  end
+
+  if type(info) == "string" then
+    for line in (info .. "\n"):gmatch("([^\n]*)\n") do push(line) end
+  elseif type(info) == "table" then
+    for _, value in ipairs(info) do push(value) end
+  end
+  return out
+end
+
+--- 手动预留：配方产出 × 1001
+local function manualReserve()
+  return S.recipe_out * RESERVE_PER
+end
+
+--- 某一台的预留量：自动模式用实测跳变，没测到就退回手动值
+local function reserveFor(tp)
+  if S.reserve_mode == "manual" then return manualReserve() end
+  if tp and tp.reserve and tp.reserve > 0 then return tp.reserve end
+  return manualReserve()
+end
+
+local function recompute()
+  for _, tp in ipairs(S.transposers) do
+    tp.threshold = math.max(0,
+        math.floor(tp.cap * S.target_pct / 100) - reserveFor(tp))
+  end
+end
+
+--- 已经学到过跳变的机器里，最大的预留量（没学到就是 0）
+local function learnedReserve()
+  local best = 0
+  for _, tp in ipairs(S.transposers) do
+    if tp.reserve and tp.reserve > best then best = tp.reserve end
+  end
+  return best
+end
+
+function say(message)
+  S.logs[#S.logs + 1] = {
+    text = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(message)),
+  }
+  while #S.logs > 300 do table.remove(S.logs, 1) end
+  S.dirty = true
+end
+
+--- 一台机器最多显示多少行传感器内容（GT 的 info 列表可能很长）
+local MACHINE_LINE_LIMIT = 12
+
+--- 把已连接的 gt_machine 的名称 + getSensorInformation 收成可滚动的行
+function refreshMachines()
+  local out = {}
+  local starts = {}
+  for index, proxy in ipairs(S.machines) do
+    local name = machineName(proxy)
+    local address = proxyAddress(proxy)
+    local managed = isManaged(proxy)
+
+    starts[index] = #out + 1
+    out[#out + 1] = {
+      text = string.format("%s #%d  %s%s",
+          managed and "[x]" or "[ ]", index, name or "gt_machine",
+          address and ("  " .. shortAddr(address)) or ""),
+      role = managed and "accent" or "muted",
+      header = index,
+    }
+
+    local lines = sensorLines(proxy)
+    if #lines == 0 then
+      out[#out + 1] = { text = "    " .. t("mach_nosensor"), role = "disabled" }
+    else
+      for line = 1, math.min(#lines, MACHINE_LINE_LIMIT) do
+        out[#out + 1] = { text = "    " .. lines[line], role = "text" }
+      end
+      if #lines > MACHINE_LINE_LIMIT then
+        out[#out + 1] = {
+          text = string.format("    … +%d", #lines - MACHINE_LINE_LIMIT),
+          role = "disabled",
+        }
+      end
+    end
+    out[#out + 1] = { text = "", role = "text" }
+  end
+
+  S.machineLines = out
+  S.machineStarts = starts
+  S.mtop = clamp(S.mtop, 1, math.max(1, #out))
+  S.msel = clamp(S.msel, 1, math.max(1, #S.machines))
+  S.dirty = true
+end
+
+local function detect()
+  local list = {}
+  for address in component.list("transposer") do
+    list[#list + 1] = address
+  end
+  table.sort(list)
+
+  S.transposers = {}
+  local multi = 0
+
+  for _, address in ipairs(list) do
+    local ok, proxy = pcall(component.proxy, address)
+    if ok and proxy then
+      local tp = {
+        addr = address, tran = proxy,
+        in_side = nil, out_side = nil,
+        cap = 0, amount = 0, last = 0,
+        label = "", threshold = 0,
+        -- 自动预留：从液位跳变反推「单次配方实际产出」
+        prev = nil, jump = 0, deltas = {}, reserve = nil,
+      }
+
+      local hatches, interfaces, others = {}, {}, {}
+      for side = 0, 5 do
+        local okName, name = pcall(proxy.getInventoryName, side)
+        if okName and name then
+          if name == "gt.blockmachines" then
+            local okCap, cap = pcall(proxy.getTankCapacity, side, 1)
+            if okCap and type(cap) == "number" and cap > 0 then
+              hatches[#hatches + 1] = { side = side, cap = cap }
+            end
+          elseif name == "tile.fluid_interface" then
+            interfaces[#interfaces + 1] = side
+          else
+            others[#others + 1] = side
+          end
+        end
+      end
+
+      -- 一个转运器边上若有两个 GT 仓（输入仓 + 输出仓），取容量最大的当输出仓
+      table.sort(hatches, function(a, b) return a.cap > b.cap end)
+      if hatches[1] then
+        tp.in_side = hatches[1].side
+        tp.cap = hatches[1].cap
+      end
+      if #hatches > 1 then multi = multi + 1 end
+
+      tp.out_side = interfaces[1] or others[1]
+
+      if tp.in_side and tp.out_side then
+        S.transposers[#S.transposers + 1] = tp
+      else
+        say(tf("log_noside", shortAddr(address)))
+      end
+    end
+  end
+
+  S.machines = {}
+  S.machineAddr = {}
+  for address in component.list("gt_machine") do
+    local ok, proxy = pcall(component.proxy, address)
+    if ok and proxy then
+      S.machines[#S.machines + 1] = proxy
+      S.machineAddr[proxy] = address
+    end
+  end
+
+  if multi > 0 then say(tf("log_multi", multi)) end
+  recompute()
+  say(tf("log_detect", #S.transposers, #S.machines))
+  if #S.transposers == 0 then say(t("log_none")) end
+
+  S.sel = clamp(S.sel, 1, math.max(1, #S.transposers))
+  S.top = 1
+
+  -- 只保留还在的转运器的历史，避免换设备后内存里留垃圾
+  local alive = {}
+  for _, tp in ipairs(S.transposers) do alive[tp.addr] = true end
+  for addr in pairs(S.hist.data) do
+    if not alive[addr] then S.hist.data[addr] = nil end
+  end
+
+  refreshMachines()
+  S.dirty = true
+end
+
+--=============================================================================
+-- 业务：液位与转运
+--=============================================================================
+local function readLevel(tp)
+  if not tp.in_side then
+    tp.amount = 0
+    return
+  end
+  local ok, tank = pcall(tp.tran.getFluidInTank, tp.in_side, 1)
+  if not ok or not tank then return end
+
+  local amount = tonumber(tank.amount) or 0
+  if tank.label then tp.label = tank.label end
+
+  -- 液位自己上涨 = 产出了一批。跳变量就是这一批的实际产量，
+  -- 正好是阈值公式里要减掉的那一项，比「配方产出 × 1001」更贴合实际倍率。
+  local prev = tp.prev
+  if prev and amount > prev and S.reserve_mode ~= "manual" then
+    local delta = amount - prev
+    local deltas = tp.deltas
+    deltas[#deltas + 1] = delta
+    while #deltas > 8 do table.remove(deltas, 1) end
+    tp.jump = delta
+
+    local biggest = 0
+    for _, value in ipairs(deltas) do
+      if value > biggest then biggest = value end
+    end
+    local limit = math.floor(tp.cap * 0.45)
+    if biggest > limit then biggest = limit end
+    if biggest ~= tp.reserve then
+      tp.reserve = biggest
+      recompute()
+    end
+  elseif prev and amount < prev then
+    tp.jump = 0
+  end
+
+  tp.prev = amount
+  tp.amount = amount
+end
+
+local function refreshLevels()
+  for _, tp in ipairs(S.transposers) do readLevel(tp) end
+end
+
+local function applyMachines(on)
+  for _, proxy in ipairs(S.machines) do
+    if isManaged(proxy) then
+      pcall(proxy.setWorkAllowed, on)
+    end
+  end
+  S.applied = on
+end
+
+local function isActive()
+  return S.running and S.rs_ok
+end
+
+--- 只转运 selected 指定的那一台（nil 表示全部）
+local function moveFluid(only)
+  local moved = 0
+  for _, tp in ipairs(S.transposers) do
+    if not only or tp == only then
+      readLevel(tp)
+      if tp.in_side and tp.out_side and tp.amount > tp.threshold then
+        local want = tp.amount - tp.threshold
+        pcall(tp.tran.transferFluid, tp.in_side, tp.out_side, want)
+        local ok, tank = pcall(tp.tran.getFluidInTank, tp.in_side, 1)
+        local actual = want
+        if ok and tank then
+          actual = tp.amount - (tonumber(tank.amount) or tp.amount)
+          if actual < 0 then actual = 0 end
+          tp.amount = tonumber(tank.amount) or tp.amount
+        end
+        tp.last = actual
+        moved = moved + actual
+      else
+        tp.last = 0
+      end
+    end
+  end
+
+  S.totals.last = moved
+  S.totals.sum = S.totals.sum + moved
+  S.totals.ticks = S.totals.ticks + 1
+
+  if moved > 0 then
+    say(tf("log_move", compact(moved), compact(S.totals.sum)))
+  end
+  S.dirty = true
+end
+
+local function readRedstone()
+  if not S.redstone then
+    S.rs_ok = true
+    return
+  end
+  local ok, signals = pcall(S.redstone.getInput)
+  if not ok or type(signals) ~= "table" then
+    S.rs_ok = true
+    return
+  end
+  local on = false
+  for side = 0, 5 do
+    if (signals[side] or 0) > 0 then
+      on = true
+      break
+    end
+  end
+  S.rs_ok = on
+end
+
+local function setupRedstone()
+  local address
+  for found in component.list("redstone") do address = found end
+  if address then
+    local ok, proxy = pcall(component.proxy, address)
+    if ok and proxy then
+      S.redstone = proxy
+      say(t("log_redstone"))
+    end
+  else
+    say(t("log_noredstone"))
+  end
+  readRedstone()
+end
+
+--=============================================================================
+-- 布局
+--=============================================================================
+local LAYOUT = {}
+
+function relayout(width, height)
+  W, H = width, height
+  LAYOUT.tabbar = rect(1, 1, W, 1)
+
+  local bodyY = 2
+  local bodyH = math.max(3, H - 1)
+  LAYOUT.body = rect(1, bodyY, W, bodyH)
+  LAYOUT.page = rect(1, bodyY, W, bodyH)
+
+  if S.page ~= "overview" then
+    LAYOUT.control, LAYOUT.log, LAYOUT.vats = nil, nil, nil
+    LAYOUT.detail, LAYOUT.chart = nil, nil
+    return
+  end
+
+  local count = #S.transposers
+
+  -- 小屏：只放列表 + 日志
+  if H < 20 or W < 60 then
+    local listH = clamp(bodyH - 7, 5, bodyH)
+    LAYOUT.control, LAYOUT.detail, LAYOUT.chart = nil, nil, nil
+    LAYOUT.vats = rect(1, bodyY, W, listH)
+    LAYOUT.log = rect(1, bodyY + listH + 1, W, math.max(3, bodyH - listH - 1))
+    return
+  end
+
+  local leftW = clamp(math.floor(W * 0.32), 28, 46)
+  leftW = math.min(leftW, W - 40)
+
+  local rightX = leftW + 2
+  local rightW = math.max(20, W - rightX + 1)
+
+  local controlH = 15
+  if controlH > bodyH - 5 then controlH = math.max(6, bodyH - 5) end
+  local logH = math.max(3, bodyH - controlH - 1)
+
+  LAYOUT.control = rect(1, bodyY, leftW, controlH)
+  LAYOUT.log = rect(1, bodyY + controlH + 1, leftW, logH)
+
+  -- 右侧：列表 / 详情 / 趋势
+  local detailH = 5
+  local vatsNeed = clamp(3 + math.max(1, count), 8, bodyH - detailH - 1)
+  local chartH = 0
+  local remain = bodyH - vatsNeed - detailH - 2
+  if remain >= 5 then chartH = math.min(remain, 24) end
+
+  local vatsH = chartH > 0 and (bodyH - detailH - 2 - chartH) or (bodyH - detailH - 1)
+  if vatsH < 6 then vatsH = 6 end
+
+  LAYOUT.vats = rect(rightX, bodyY, rightW, vatsH)
+  LAYOUT.detail = rect(rightX, bodyY + vatsH + 1, rightW, detailH)
+  if chartH > 0 then
+    LAYOUT.chart = rect(rightX, bodyY + vatsH + detailH + 2, rightW, chartH)
+  else
+    LAYOUT.chart = nil
+  end
+end
+
+--=============================================================================
+-- 组件框架（key / rect / fingerprint / draw / hitbox）
+--=============================================================================
+local renderer = {
+  fingerprints = {},
+  boxesByKey = {},
+  boxes = {},
+  forceAll = true,
+}
+
+function invalidate(key)
+  if key then
+    renderer.fingerprints[key] = nil
+  else
+    renderer.forceAll = true
+  end
+end
+
+local function hitTest(x, y)
+  for _, box in ipairs(renderer.boxes) do
+    if inside(box.rect, x, y) then return box.action end
+  end
+  return nil
+end
+
+--=============================================================================
+-- 语义小工具
+--=============================================================================
+local function fillRole(tp)
+  local ratio = (tp.cap > 0) and (tp.amount / tp.cap) or 0
+  local delta = math.abs(ratio * 100 - S.target_pct)
+  if delta <= 1.58 then return "barOk" end
+  if delta <= 6 then return "barWarn" end
+  return "barDanger"
+end
+
+local function stateText()
+  if not S.running then return t("st_pause"), "warning" end
+  if not S.rs_ok then return t("st_rs"), "danger" end
+  return t("st_run"), "success"
+end
+
+local function redstoneText()
+  if not S.redstone then return t("rs_none"), "disabled" end
+  if S.rs_ok then return t("rs_on"), "success" end
+  return t("rs_off"), "danger"
+end
+
+--=============================================================================
+-- 组件：页签
+--=============================================================================
+local function tabbarComponent(p)
+  local box = LAYOUT.tabbar
+
+  local function fingerprint()
+    local parts = { S.lang, S.page, box.w }
+    return table.concat(parts, "\x1f")
+  end
+
+  local function draw(ctx)
+    p:fill(box, "menu")
+
+    local tabs = {
+      { key = "overview", label = t("tab_overview") },
+      { key = "machines", label = t("tab_machines") },
+      { key = "settings", label = t("tab_settings") },
+      { key = "help",     label = t("tab_help") },
+    }
+
+    local x = 1
+    local title = " " .. t("app_title") .. " "
+    if p:measure(title) + 24 < box.w then
+      p:text(1, 1, title, "muted", "menu")
+      x = p:measure(title) + 1
+    end
+
+    for _, tab in ipairs(tabs) do
+      local text = " " .. tab.label .. " "
+      local width = p:measure(text)
+      if x + width <= box.w then
+        local chip = rect(x, 1, width, 1)
+        local active = (S.page == tab.key)
+        p:button(chip, text, false, false,
+            active and "accent" or "text",
+            active and "chipActive" or "chip")
+        ctx.hitBoxes[#ctx.hitBoxes + 1] = { action = { type = "page", page = tab.key }, rect = chip }
+        x = x + width + 1
+      end
+    end
+
+    local hint = t("hint_tabs")
+    if x + p:measure(hint) + 3 <= box.w then
+      p:textRight(2, 1, box.w - 2, hint, "muted", "menu")
+    end
+  end
+
+  return { key = "tabbar", rect = box, fingerprint = fingerprint, draw = draw }
+end
+
+--=============================================================================
+-- 组件：控制面板
+--=============================================================================
+local function controlComponent(p)
+  local box = LAYOUT.control
+  if not box or box.w < 16 or box.h < 8 then return nil end
+
+  local function fingerprint()
+    local st, rs = stateText(), redstoneText()
+    return table.concat({
+      S.lang, box.w, box.h, S.running and "1" or "0", S.rs_ok and "1" or "0",
+      tostring(S.redstone ~= nil), st, rs, S.reserve_mode,
+      string.format("%.2f", S.target_pct), tostring(S.interval),
+      tostring(learnedReserve()), tostring(S.totals.sum), tostring(S.totals.ticks),
+    }, "\x1f")
+  end
+
+  local function reserveText()
+    if S.reserve_mode == "manual" then
+      return "手动 " .. compact(manualReserve()) .. " L"
+    end
+    local learned = learnedReserve()
+    if learned > 0 then return "自动 " .. compact(learned) .. " L" end
+    return "自动 " .. t("learn_none")
+  end
+
+  local function draw(ctx)
+    p:panel(box, t("p_control"))
+    local innerX = box.x + 2
+    local innerW = box.w - 4
+    local y = box.y + 1
+
+    local st, stRole = stateText()
+    local rs, rsRole = redstoneText()
+    local rows = {
+      { t("lbl_state"), st, stRole },
+      { t("lbl_redstone"), rs, rsRole },
+      { t("lbl_target"), string.format("%.2f%%", S.target_pct), "text" },
+      { t("lbl_interval"), fmt(S.interval) .. " s", "text" },
+      { t("lbl_reserve"), reserveText(), "text" },
+      { t("lbl_total"), string.format("%s L ×%s", compact(S.totals.sum), fmt(S.totals.ticks)), "accent" },
+    }
+
+    local labelW = math.min(10, math.max(6, math.floor(innerW * 0.38)))
+    for _, row in ipairs(rows) do
+      if y > box.y + box.h - 2 then break end
+      p:text(innerX, y, row[1], "muted", "surface", labelW)
+      p:text(innerX + labelW, y, row[2], row[3], "surface", innerW - labelW)
+      y = y + 1
+    end
+
+    -- 按钮：2×2 + 一行全宽。行距 2，否则相邻两行的按钮底色会连成一整块
+    local buttons = {
+      { action = "toggle", label = S.running and t("btn_pause") or t("btn_resume"), role = "warning" },
+      { action = "move",   label = t("btn_move"),   role = "accent", needActive = true },
+      { action = "rescan", label = t("btn_rescan"), role = "text" },
+      { action = "clear",  label = t("btn_clear"),  role = "text" },
+      { action = "quit",   label = t("btn_quit"),   role = "danger" },
+    }
+
+    local gridW = math.max(8, box.w - 6)
+    local halfW = math.max(6, math.floor((gridW - 1) / 2))
+    local stride = 2
+    local blockH = 1 + stride * 2
+    local startY = box.y + box.h - 1 - blockH
+    if startY < y + 1 then
+      stride = 1
+      blockH = 3
+      startY = box.y + box.h - 1 - blockH
+      if startY < y + 1 then startY = y + 1 end
+    end
+
+    local function drawButton(item, x, yy, width)
+      if yy > box.y + box.h - 2 then return end
+      local b = rect(x, yy, width, 1)
+      local disabled = (item.needActive == true) and not isActive()
+      p:button(b, item.label, false, disabled, item.role, "chip")
+      if not disabled then
+        ctx.hitBoxes[#ctx.hitBoxes + 1] = { action = { type = "action", name = item.action }, rect = b }
+      end
+    end
+
+    drawButton(buttons[1], box.x + 3, startY, halfW)
+    drawButton(buttons[2], box.x + 3 + halfW + 1, startY, gridW - halfW - 1)
+    drawButton(buttons[3], box.x + 3, startY + stride, halfW)
+    drawButton(buttons[4], box.x + 3 + halfW + 1, startY + stride, gridW - halfW - 1)
+    drawButton(buttons[5], box.x + 3, startY + stride * 2, gridW)
+  end
+
+  return { key = "control", rect = box, fingerprint = fingerprint, draw = draw }
+end
+
+--=============================================================================
+-- 组件：输出仓列表
+--=============================================================================
+local function columnLayout(innerW)
+  -- 窄屏先砍掉地址列（详情面板里还有完整地址），把宽度让给液位条
+  local hasAddr = innerW >= 56
+  local hasThr = innerW >= 74
+  local hasLast = innerW >= 94
+  local widths = {
+    no = 3,
+    addr = hasAddr and 9 or 0,
+    pct = 7,
+    amt = 16,
+    thr = hasThr and 12 or 0,
+    last = hasLast and 10 or 0,
+  }
+  widths.hasAddr = hasAddr
+  local fixed = widths.no + widths.addr + widths.pct + widths.amt
+                + widths.thr + widths.last + 3
+  widths.bar = math.max(8, innerW - fixed)
+  return widths
+end
+
+local function vatsComponent(p)
+  local box = LAYOUT.vats
+  if not box or box.w < 20 or box.h < 4 then return nil end
+
+  local innerX = box.x + 2
+  local innerW = box.w - 4
+  local cols = columnLayout(innerW)
+  local rowCount = math.max(1, box.h - 3)
+  S.top = clamp(S.top, 1, math.max(1, #S.transposers - rowCount + 1))
+
+  local function fingerprint()
+    local parts = {
+      S.lang, box.w, box.h, S.top, S.sel,
+      string.format("%.2f", S.target_pct), tostring(S.recipe_out),
+    }
+    for _, tp in ipairs(S.transposers) do
+      parts[#parts + 1] = table.concat({
+        tp.addr, tostring(tp.amount), tostring(tp.cap),
+        tostring(tp.threshold), tostring(tp.last), tostring(tp.in_side),
+        tostring(tp.out_side),
+      }, ":")
+    end
+    return table.concat(parts, "\x1f")
+  end
+
+  local function draw(ctx)
+    p:panel(box, string.format("%s  (%d)", t("p_vats"), #S.transposers))
+
+    local y = box.y + 1
+    p:text(innerX, y, t("hdr_no"), "muted", "surface", cols.no)
+    local xAddr = innerX + cols.no
+    if cols.addr > 0 then
+      p:text(xAddr, y, t("hdr_addr"), "muted", "surface", cols.addr)
+    end
+    local xBar = xAddr + cols.addr
+    p:text(xBar, y, (cols.bar >= 12) and t("hdr_bar") or t("hdr_bar_short"),
+        "muted", "surface", cols.bar)
+    local xPct = xBar + cols.bar
+    p:text(xPct, y, t("hdr_pct"), "muted", "surface", cols.pct)
+    local xAmt = xPct + cols.pct
+    p:text(xAmt, y, t("hdr_amt"), "muted", "surface", cols.amt)
+    local xThr = xAmt + cols.amt
+    if cols.thr > 0 then
+      p:text(xThr, y, t("hdr_thr"), "muted", "surface", cols.thr)
+    end
+    if cols.last > 0 then
+      p:text(xThr + cols.thr, y, t("hdr_last"), "muted", "surface", cols.last)
+    end
+
+    y = box.y + 2
+    local count = #S.transposers
+    if count == 0 then
+      p:text(innerX, y + 1, t("empty_hint"), "warning", "surface", innerW)
+      return
+    end
+
+    for index = S.top, count do
+      if y > box.y + box.h - 2 then break end
+      local tp = S.transposers[index]
+      local selected = (index == S.sel)
+      local bg = selected and "cellSelected" or "surface"
+      if selected then p:fill(rect(innerX - 1, y, innerW + 2, 1), bg) end
+
+      p:text(innerX, y, string.format("%2d", index), selected and "accent" or "muted", bg, cols.no)
+      if cols.addr > 0 then
+        p:text(xAddr, y, shortAddr(tp.addr), "text", bg, cols.addr)
+      end
+
+      local ratio = (tp.cap > 0) and (tp.amount / tp.cap) or 0
+      p:bar(rect(xBar, y, cols.bar, 1), ratio, fillRole(tp), "barTrack")
+
+      -- 阈值刻度：目标% 在条上的位置
+      local mark = math.floor(S.target_pct / 100 * cols.bar + 0.5)
+      if mark > 0 and mark < cols.bar then
+        local filled = math.floor(cols.bar * ratio)
+        p:text(xBar + mark - 1, y, "│", "barMark",
+            mark <= filled and fillRole(tp) or "barTrack")
+      end
+
+      p:text(xPct, y, string.format("%5.1f%%", ratio * 100), fillRole(tp), bg, cols.pct)
+      p:text(xAmt, y, compact(tp.amount) .. "/" .. compact(tp.cap), "text", bg, cols.amt)
+      if cols.thr > 0 then
+        p:text(xThr, y, compact(tp.threshold), "muted", bg, cols.thr)
+      end
+      if cols.last > 0 then
+        p:text(xThr + cols.thr, y,
+            (tp.last > 0) and compact(tp.last) or "-",
+            (tp.last > 0) and "success" or "disabled", bg, cols.last)
+      end
+
+      ctx.hitBoxes[#ctx.hitBoxes + 1] = {
+        action = { type = "select", index = index },
+        rect = rect(innerX - 1, y, innerW + 2, 1),
+      }
+      y = y + 1
+    end
+
+    if count > rowCount then
+      local hint = string.format("%d-%d/%d ", S.top,
+          math.min(count, S.top + rowCount - 1), count)
+      p:textRight(2, box.y, box.w - 4, hint, "muted", "surface")
+    end
+  end
+
+  return { key = "vats", rect = box, fingerprint = fingerprint, draw = draw }
+end
+
+--=============================================================================
+-- 组件：选中详情
+--=============================================================================
+local function detailComponent(p)
+  local box = LAYOUT.detail
+  if not box or box.w < 20 or box.h < 4 then return nil end
+  local tp = S.transposers[S.sel]
+
+  local function fingerprint()
+    if not tp then
+      return table.concat({ S.lang, box.w, "none" }, "\x1f")
+    end
+    return table.concat({
+      S.lang, box.w, tp.addr, tostring(tp.amount), tostring(tp.cap),
+      tostring(tp.threshold), tostring(tp.in_side), tostring(tp.out_side),
+      tostring(tp.last), tp.label,
+    }, "\x1f")
+  end
+
+  local function draw()
+    p:panel(box, t("p_detail"))
+    local innerX = box.x + 2
+    local innerW = box.w - 4
+    local y = box.y + 1
+
+    if not tp then
+      p:text(innerX, y, t("det_none"), "muted", "surface", innerW)
+      return
+    end
+
+    local ratio = (tp.cap > 0) and (tp.amount / tp.cap) or 0
+    p:text(innerX, y, string.format("#%d  %s   %s", S.sel, tostring(tp.addr),
+        (tp.label ~= "" and tp.label or "-")), "accent", "surface", innerW)
+    y = y + 1
+
+    local function num(v)
+      return (innerW >= 60) and fmt(v) or compact(v)
+    end
+
+    p:text(innerX, y, string.format("%s %s  ·  %s %s  ·  %s→%s",
+        t("det_cap"), num(tp.cap),
+        t("det_thr"), num(tp.threshold),
+        tostring(tp.in_side or "-"), tostring(tp.out_side or "-")), "text", "surface", innerW)
+    y = y + 1
+
+    if y <= box.y + box.h - 2 then
+      local jump = (tp.jump and tp.jump > 0) and num(tp.jump) or "-"
+      p:text(innerX, y, string.format("%s %s (%.1f%%)  ·  %s %s",
+          t("det_amt"), num(tp.amount), ratio * 100,
+          t("det_jump"), jump), "muted", "surface", innerW)
+    end
+  end
+
+  return { key = "detail", rect = box, fingerprint = fingerprint, draw = draw }
+end
+
+--=============================================================================
+-- 组件：液位趋势（每列一个采样，最新的贴右边，往左是历史）
+--=============================================================================
+local function chartComponent(p)
+  local box = LAYOUT.chart
+  if not box or box.w < 20 or box.h < 5 then return nil end
+
+  local function history()
+    local tp = S.transposers[S.sel]
+    if not tp then return {} end
+    return S.hist.data[tp.addr] or {}
+  end
+
+  local function fingerprint()
+    local values = history()
+    local last = values[#values] or 0
+    return table.concat({
+      S.lang, box.w, box.h, S.sel,
+      string.format("%.3f", last), tostring(#values),
+    }, "\x1f")
+  end
+
+  local function draw()
+    local tp = S.transposers[S.sel]
+    local values = history()
+    local innerX = box.x + 2
+    local innerW = box.w - 4
+    local innerY = box.y + 1
+    local innerH = box.h - 2
+    if innerW < 2 or innerH < 1 then return end
+
+    -- 自适应纵轴：围着数据取一段窗口。0~100% 全量程下，48%~52% 这段只有半行高，看不出东西
+    local lo, hi = 0, 100
+    if #values > 0 then
+      local minValue, maxValue = 100, 0
+      for _, value in ipairs(values) do
+        local pct = value * 100
+        if pct < minValue then minValue = pct end
+        if pct > maxValue then maxValue = pct end
+      end
+      local span = math.max(maxValue - minValue, 10)   -- 至少 10 个百分点，免得小波动像过山车
+      local mid = (minValue + maxValue) / 2
+      lo = mid - span / 2 - 4
+      hi = mid + span / 2 + 4
+      local need = 20 - (hi - lo)                     -- 至少 20 个点的量程
+      if need > 0 then
+        lo = lo - need / 2
+        hi = hi + need / 2
+      end
+      if lo < 0 then
+        hi = hi - lo
+        lo = 0
+      end
+      if hi > 100 then
+        lo = lo - (hi - 100)
+        hi = 100
+      end
+      lo = math.max(0, lo)
+      hi = math.min(100, hi)
+    end
+
+    local function rowOf(pct)
+      local ratio = (pct - lo) / (hi - lo)
+      if ratio < 0 then ratio = 0 end
+      if ratio > 1 then ratio = 1 end
+      return math.floor(ratio * innerH + 0.5)
+    end
+
+    local head = t("p_chart")
+    if tp then
+      local current = (tp.cap > 0) and (tp.amount / tp.cap * 100) or 0
+      head = string.format("%s  %s  %.1f%%  %s %.1f%%  %d-%d%%",
+          head, shortAddr(tp.addr), current, t("lbl_target"), S.target_pct,
+          math.floor(lo + 0.5), math.floor(hi + 0.5))
+    end
+    p:panel(box, head)
+
+    if #values == 0 then
+      p:text(innerX, innerY + math.floor(innerH / 2), t("chart_wait"), "muted", "surface", innerW)
+      return
+    end
+
+    -- 目标刻度线：整行虚线，先画，柱子再盖上去
+    local targetY = innerY + innerH - rowOf(S.target_pct)
+    for offset = 0, innerW - 1, 2 do
+      p:text(innerX + offset, targetY, "·", "muted", "surface", 1)
+    end
+
+    -- 最新的贴右边画，历史往左排；不足一屏时左边空着，一眼能看出「刚开始」
+    local shown = math.min(#values, innerW)
+    local first = #values - shown + 1
+    for index = 0, shown - 1 do
+      local value = values[first + index]
+      local height = rowOf(value * 100)
+      local delta = math.abs(value * 100 - S.target_pct)
+      local role = (delta <= 1.58) and "barOk"
+          or ((delta <= 6) and "barWarn" or "barDanger")
+      local x = innerX + innerW - shown + index
+      for row = 1, height do
+        p:fill(rect(x, innerY + innerH - row, 1, 1), role)
+      end
+    end
+  end
+
+  return { key = "chart", rect = box, fingerprint = fingerprint, draw = draw }
+end
+
+--=============================================================================
+-- 组件：日志
+--=============================================================================
+local function logComponent(p)
+  local box = LAYOUT.log
+  if not box or box.w < 12 or box.h < 3 then return nil end
+
+  local function fingerprint()
+    local last = S.logs[#S.logs]
+    return table.concat({
+      S.lang, box.w, box.h, tostring(#S.logs), last and last.text or "",
+    }, "\x1f")
+  end
+
+  local function draw()
+    p:panel(box, t("p_log"))
+    local innerX = box.x + 2
+    local innerW = box.w - 4
+    local lines = box.h - 2
+    if lines <= 0 then return end
+
+    local total = #S.logs
+    local from = math.max(1, total - lines + 1)
+    local y = box.y + 1
+    for index = from, total do
+      local entry = S.logs[index]
+      p:text(innerX, y, entry.text, (index == total) and "text" or "muted",
+          "surface", innerW)
+      y = y + 1
+      if y > box.y + box.h - 2 then break end
+    end
+  end
+
+  return { key = "log", rect = box, fingerprint = fingerprint, draw = draw }
+end
+
+--=============================================================================
+-- 机器页：看看适配器到底能读到什么
+--=============================================================================
+local function machinesComponent(p)
+  local box = LAYOUT.page
+  if not box or box.w < 30 or box.h < 6 then return nil end
+
+  local innerX = box.x + 2
+  local innerW = box.w - 4
+  local rowCount = math.max(1, box.h - 4)   -- 留一行给底部提示
+
+  local function fingerprint()
+    local managed = 0
+    for _, proxy in ipairs(S.machines) do
+      if isManaged(proxy) then managed = managed + 1 end
+    end
+    return table.concat({
+      S.lang, box.w, box.h, S.mtop, S.msel, tostring(#S.machineLines),
+      tostring(#S.machines), tostring(managed),
+    }, "\x1f")
+  end
+
+  local function draw(ctx)
+    S.mtop = clamp(S.mtop, 1, math.max(1, #S.machineLines - rowCount + 1))
+
+    local managed = 0
+    for _, proxy in ipairs(S.machines) do
+      if isManaged(proxy) then managed = managed + 1 end
+    end
+
+    local title = string.format("%s  (%d)  %s %d", t("p_machines"),
+        #S.machines, t("mach_manage"), managed)
+    if #S.machineLines > rowCount then
+      title = title .. string.format("  %d/%d", S.mtop, #S.machineLines)
+    end
+    p:panel(box, title)
+
+    local y = box.y + 1
+    if #S.machineLines == 0 then
+      p:text(innerX, y, t("mach_none"), "warning", "surface", innerW)
+    else
+      for index = S.mtop, #S.machineLines do
+        if y > box.y + box.h - 3 then break end
+        local line = S.machineLines[index]
+        local selected = line.header and line.header == S.msel
+        local bg = selected and "cellSelected" or "surface"
+        if selected then p:fill(rect(innerX - 1, y, innerW + 2, 1), bg) end
+        p:text(innerX, y, line.text, line.role, bg, innerW)
+
+        if line.header then
+          -- 点前面的 [x] 切换接管，点别处选中这台
+          ctx.hitBoxes[#ctx.hitBoxes + 1] = {
+            action = { type = "machinetoggle", index = line.header },
+            rect = rect(innerX, y, 3, 1),
+          }
+          ctx.hitBoxes[#ctx.hitBoxes + 1] = {
+            action = { type = "machineselect", index = line.header },
+            rect = rect(innerX, y, innerW, 1),
+          }
+        end
+        y = y + 1
+      end
+    end
+
+    p:textRight(2, box.y + box.h - 2, box.w - 4, t("mach_hint") .. "  ", "muted", "surface")
+  end
+
+  return { key = "machines", rect = box, fingerprint = fingerprint, draw = draw }
+end
+
+--=============================================================================
+-- 设置页
+--=============================================================================
+local FIELDS = {
+  { key = "target_pct",   label = "set_target",   step = 0.01, min = 30, max = 70 },
+  { key = "reserve_mode", label = "set_reserve" },
+  { key = "recipe_out",   label = "set_recipe",   step = 1,    min = 1,  max = 99999 },
+  { key = "interval",     label = "set_interval", step = 1,    min = 1,  max = 600 },
+  { key = "lang",         label = "set_lang" },
+}
+
+--- 这两个字段是「左右切换」的，不弹输入框
+local function isToggle(field)
+  return field.key == "lang" or field.key == "reserve_mode"
+end
+
+local function fieldValue(field)
+  if field.key == "target_pct" then return string.format("%.2f %%", S.target_pct) end
+  if field.key == "recipe_out" then return fmt(S.recipe_out) .. " L" end
+  if field.key == "interval" then return fmt(S.interval) .. " s" end
+  if field.key == "lang" then return (S.lang == "zh") and "中文 Chinese" or "English" end
+  if field.key == "reserve_mode" then
+    return (S.reserve_mode == "auto") and t("reserve_auto") or t("reserve_manual")
+  end
+  return "-"
+end
+
+local function fieldRaw(field)
+  if field.key == "target_pct" then return string.format("%.2f", S.target_pct) end
+  return tostring(S[field.key])
+end
+
+--- 居中卡片：设置页和帮助页不要铺满整屏，大屏幕上更好看
+local function cardRect(preferredW, preferredH)
+  local cw = math.min(W - 2, preferredW)
+  local chh = math.min(H - 2, preferredH)
+  local x = math.max(1, math.floor((W - cw) / 2) + 1)
+  local y = math.max(2, 2 + math.floor((H - 1 - chh) / 2))
+  return rect(x, y, cw, chh)
+end
+
+local function settingsComponent(p)
+  local box = cardRect(78, 14)
+  if not box or box.w < 30 or box.h < 8 then return nil end
+
+  local function fingerprint()
+    local parts = { S.lang, box.w, box.h, tostring(S.sfield) }
+    for _, field in ipairs(FIELDS) do parts[#parts + 1] = fieldValue(field) end
+    parts[#parts + 1] = S.edit and ("e:" .. S.edit.buf) or "n"
+    return table.concat(parts, "\x1f")
+  end
+
+  local function draw(ctx)
+    p:panel(box, t("set_head"))
+    local innerX = box.x + 2
+    local innerW = box.w - 4
+    local labelW = math.min(22, math.floor(innerW * 0.42))
+    local valueX = innerX + labelW
+    local valueW = math.max(8, innerX + innerW - valueX)
+    local y = box.y + 1
+
+    for index, field in ipairs(FIELDS) do
+      local selected = (S.sfield == index)
+      local bg = selected and "cellSelected" or "surface"
+      if selected then p:fill(rect(innerX - 1, y, innerW + 2, 1), bg) end
+      p:text(innerX, y, t(field.label), selected and "accent" or "muted", bg, labelW - 1)
+
+      local editing = S.edit and S.edit.field == index
+      local text = editing and (S.edit.buf .. "_") or fieldValue(field)
+      p:text(valueX, y, text, editing and "warning" or "text", bg, valueW)
+
+      ctx.hitBoxes[#ctx.hitBoxes + 1] = {
+        action = { type = "field", index = index },
+        rect = rect(innerX - 1, y, innerW + 2, 1),
+      }
+      y = y + 1
+    end
+
+    local noteY = y + 1
+    p:text(innerX, noteY, t("set_note1"), "muted", "surface", innerW)
+    p:text(innerX, noteY + 1, t("set_note2"), "muted", "surface", innerW)
+
+    local buttonY = math.min(box.y + box.h - 3, noteY + 3)
+    local halfW = math.max(9, math.floor((innerW - 1) / 2))
+    local saveBox = rect(innerX, buttonY, halfW, 1)
+    local resetBox = rect(innerX + halfW + 1, buttonY, innerW - halfW - 1, 1)
+    p:button(saveBox, t("set_save"), false, false, "accent", "chipActive")
+    p:button(resetBox, t("set_reset"), false, false, "warning", "chip")
+    ctx.hitBoxes[#ctx.hitBoxes + 1] = { action = { type = "action", name = "save" }, rect = saveBox }
+    ctx.hitBoxes[#ctx.hitBoxes + 1] = { action = { type = "action", name = "reset" }, rect = resetBox }
+
+    local hintY = box.y + box.h - 2
+    if hintY > buttonY then
+      p:text(innerX, hintY, S.edit and t("set_edit") or t("set_nav"),
+          S.edit and "warning" or "accent", "surface", innerW)
+    end
+  end
+
+  return { key = "settings", rect = box, fingerprint = fingerprint, draw = draw }
+end
+
+--=============================================================================
+-- 帮助页
+--=============================================================================
+local HELP = {
+  zh = {
+    "细菌培养缸自动化 · OC 控制台",
+    "",
+    "【接线】",
+    "  · 转运器一侧贴输出仓，另一侧贴 ME 二合一接口（或普通容器）。",
+    "  · 输出仓识别为 gt.blockmachines，接口识别为 tile.fluid_interface。",
+    "  · 转运器周围别放别的仓室，否则可能认错方向；可用 GT 工具关闭无关面。",
+    "  · 多台培养缸共用一台 OC 电脑时，机器用适配器 + MFU 远程接入即可。",
+    "",
+    "【原理】",
+    "  · 每隔「检测间隔」读一次输出仓液位，把高过阈值的部分转到接口。",
+    "  · 阈值 = 输出仓容量 × 目标% - 预留量。",
+    "  · 预留量默认「自动」：机器每出一批货液位会跳一次，跳多少就是这批产量，",
+    "    程序取最近几次的最大值当预留，比写死「配方产出 × 1001」更贴合实际倍率。",
+    "  · 目标 50% 时产出倍率最高（1001 倍），可用区间约 48.42%~51.58%。",
+    "  · 不间断运行时，常态液位应略低于半满，给下一批产物留位置。",
+    "",
+    "【机器页】",
+    "  · 用适配器把培养缸主机接进 OC 网络后，这里会列出每台机器的名称和",
+    "    getSensorInformation() 的原文（GT 的 info 文本），可以看主机到底报了哪些字段。",
+    "  · 配方产出量一般不在传感器文本里（那套文本是 GT 的 info 面板内容），",
+    "    所以预留量靠实测跳变，而不是读主机。",
+    "  · 主机接上适配器就会自动变成「被接管」：暂停或无红石信号时，程序会把机器",
+    "    面板上的「允许工作」关掉，退出时再打开。不想被它管的机器在这页按回车放行。",
+    "  · 网络里如果还有别的 GT 机器，记得在机器页把它们放行，否则会被一起开关。",
+    "",
+    "【趋势图】",
+    "  · 每秒给每台输出仓记一个液位点，选中的那台画在右下角：最新在最右，往左是历史。",
+    "  · 柱子高=液位高；颜色看离目标多远：绿=±1.58% 内，黄=±6% 内，红=更远。",
+    "  · 横虚线是目标%，纵轴会自适应（标题右边那组数就是当前量程），所以小波动也看得清。",
+    "",
+    "【操作】",
+    "  · 点行选中、点按钮执行；Tab 切页 / ↑↓ 选行 / 空格 暂停 / Q 退出。",
+    "  · 按 R 重新扫描（新接入转运器后必须重扫）。",
+    "  · 设置页改完自动存到 /home/BacterialVat.cfg。",
+    "",
+    "【注意】",
+    "  · 堆叠多台时，检测间隔建议不超过配方时间的一半。",
+    "  · 程序退出时会把所有 GT 机器恢复为「允许工作」。",
+  },
+  en = {
+    "Bacterial Vat automation - OC console",
+    "",
+    "Wiring",
+    "  transposer: one side on the output hatch, the other on the ME",
+    "  fluid interface. hatch = gt.blockmachines, iface = tile.fluid_interface.",
+    "  keep other hatches away from the transposer.",
+    "",
+    "Logic",
+    "  every period, read the hatch and move everything above the",
+    "  threshold out. threshold = cap * target% - reserve.",
+    "  reserve is learned: each craft makes the level jump, and the jump",
+    "  size is that batch's output. max of the last few jumps is used.",
+    "  peak output near 50% fill (1001x), usable 48.42%..51.58%.",
+    "",
+    "Machines page",
+    "  with an adapter on the vat controller, this page lists each machine's",
+    "  name and raw getSensorInformation() text.",
+    "  Machines are taken over automatically: pause / no redstone turns their",
+    "  work-allowed flag off, and quitting turns it back on. Press enter on a",
+    "  machine here to leave it alone. Release any other GT machine on the net.",
+    "",
+    "Trend chart",
+    "  one point per second per hatch; the selected one is drawn newest-on-the-right.",
+    "  bar height = fill; colour = distance to target (green within 1.58%).",
+    "  the dashed row is the target, and the y axis auto-scales (range shown in title).",
+    "",
+    "Keys",
+    "  tab pages / up-down select / space pause / R rescan / Q quit.",
+    "  settings are stored in /home/BacterialVat.cfg.",
+  },
+}
+
+local function helpComponent(p)
+  local lines = HELP[S.lang] or HELP.zh
+  local box = cardRect(92, math.min(#lines + 3, H - 2))
+  if not box or box.w < 30 or box.h < 8 then return nil end
+
+  local function fingerprint()
+    return table.concat({ S.lang, box.w, box.h }, "\x1f")
+  end
+
+  local function draw()
+    p:panel(box, t("help_title") .. "  " .. VERSION)
+    local innerX = box.x + 2
+    local innerW = box.w - 4
+    local y = box.y + 1
+    for _, line in ipairs(lines) do
+      if y > box.y + box.h - 3 then break end
+      p:text(innerX, y, line, "text", "surface", innerW)
+      y = y + 1
+    end
+    p:textRight(2, box.y + box.h - 2, box.w - 4, t("help_back") .. " ", "muted", "surface")
+  end
+
+  return { key = "help", rect = box, fingerprint = fingerprint, draw = draw }
+end
+
+--=============================================================================
+-- 渲染
+--=============================================================================
+local function buildComponents()
+  local list = {}
+
+  if S.page == "settings" then
+    local item = settingsComponent(painter)
+    if item then list[#list + 1] = item end
+  elseif S.page == "help" then
+    local item = helpComponent(painter)
+    if item then list[#list + 1] = item end
+  elseif S.page == "machines" then
+    local item = machinesComponent(painter)
+    if item then list[#list + 1] = item end
+  else
+    list[#list + 1] = tabbarComponent(painter)
+    if LAYOUT.control then list[#list + 1] = controlComponent(painter) end
+    if LAYOUT.vats then list[#list + 1] = vatsComponent(painter) end
+    if LAYOUT.detail then list[#list + 1] = detailComponent(painter) end
+    if LAYOUT.chart then list[#list + 1] = chartComponent(painter) end
+    if LAYOUT.log then list[#list + 1] = logComponent(painter) end
+  end
+
+  -- 页签在每一页都要在
+  if S.page ~= "overview" then
+    list[#list + 1] = tabbarComponent(painter)
+  end
+
+  local cleaned = {}
+  for _, item in ipairs(list) do
+    if item then cleaned[#cleaned + 1] = item end
+  end
+  return cleaned
+end
+
+local function render()
+  local components = buildComponents()
+  local ctx = { hitBoxes = {} }
+
+  if renderer.forceAll then
+    painter:clear(rect(1, 1, W, H))
+    renderer.fingerprints = {}
+    renderer.boxesByKey = {}
+  end
+
+  for _, item in ipairs(components) do
+    local key = item.key
+    local fingerprint = item.fingerprint()
+    if renderer.forceAll or renderer.fingerprints[key] ~= fingerprint then
+      ctx.hitBoxes = {}
+      painter:fill(item.rect, "canvas")
+      item.draw(ctx)
+      renderer.boxesByKey[key] = ctx.hitBoxes
+      renderer.fingerprints[key] = fingerprint
+    end
+  end
+
+  renderer.boxes = {}
+  for _, item in ipairs(components) do
+    for _, box in ipairs(renderer.boxesByKey[item.key] or {}) do
+      renderer.boxes[#renderer.boxes + 1] = box
+    end
+  end
+  renderer.forceAll = false
+end
+
+--=============================================================================
+-- 输入
+--=============================================================================
+local KEY = {
+  esc = 1, tab = 15, back = 14, enter = 28,
+  up = 200, down = 208, left = 203, right = 205,
+  pgup = 201, pgdn = 209,
+}
+
+--- key_down 的 char 是 Unicode 码点（数字），要转成字符串
+local function keyChar(code)
+  if type(code) == "number" and code > 0 then
+    local ok, str = pcall(unicode.char, code)
+    if ok then return str end
+  end
+  return ""
+end
+
+local function setField(index)
+  S.sfield = clamp(index, 1, #FIELDS)
+  S.dirty = true
+end
+
+local function startEdit(index)
+  local field = FIELDS[index]
+  if not field or isToggle(field) then return end
+  -- buf 先放旧值，敲第一个数字时整体替换，手感更像输入框
+  S.edit = { field = index, buf = fieldRaw(field), fresh = true }
+  S.dirty = true
+end
+
+local function commitEdit()
+  if not S.edit then return end
+  local field = FIELDS[S.edit.field]
+  local value = tonumber(S.edit.buf)
+  if field and value then
+    value = clamp(value, field.min, field.max)
+    S[field.key] = value
+    if field.key == "interval" then S.interval = math.floor(value) end
+    if field.key == "target_pct" then
+      S.target_pct = math.floor(value * 100 + 0.5) / 100
+    end
+    recompute()
+    saveConfig()
+    say(t("log_saved"))
+  end
+  S.edit = nil
+  S.dirty = true
+end
+
+local function resetDefaults()
+  S.target_pct = 50.0
+  S.recipe_out = 4
+  S.interval = 15
+  S.lang = "zh"
+  S.reserve_mode = "auto"
+  recompute()
+  saveConfig()
+  say(t("log_saved"))
+  S.dirty = true
+end
+
+local function adjustField(delta)
+  local field = FIELDS[S.sfield]
+  if not field then return end
+  if field.key == "lang" then
+    S.lang = (S.lang == "zh") and "en" or "zh"
+    saveConfig()
+  elseif field.key == "reserve_mode" then
+    S.reserve_mode = (S.reserve_mode == "auto") and "manual" or "auto"
+    recompute()
+    saveConfig()
+  else
+    local value = clamp(S[field.key] + delta * field.step, field.min, field.max)
+    S[field.key] = value
+    if field.key == "interval" then S.interval = math.floor(value) end
+    if field.key == "target_pct" then
+      S.target_pct = math.floor(value * 100 + 0.5) / 100
+    end
+    recompute()
+    saveConfig()
+  end
+  S.dirty = true
+end
+
+local function goPage(page)
+  S.page = page
+  S.edit = nil
+  if page == "machines" then refreshMachines() end
+  invalidate(nil)
+  relayout(W, H)
+  S.dirty = true
+end
+
+local PAGE_ORDER = { "overview", "machines", "settings", "help" }
+
+local function cyclePage(delta)
+  local index = 1
+  for position, name in ipairs(PAGE_ORDER) do
+    if name == S.page then
+      index = position
+      break
+    end
+  end
+  index = ((index - 1 + delta) % #PAGE_ORDER) + 1
+  goPage(PAGE_ORDER[index])
+end
+
+local function action(name)
+  if name == "toggle" then
+    S.running = not S.running
+    if S.running then readRedstone() end
+  elseif name == "move" then
+    if isActive() then moveFluid(nil) end
+  elseif name == "rescan" then
+    detect()
+    if isActive() then applyMachines(true) end
+    relayout(W, H)
+  elseif name == "clear" then
+    S.logs = {}
+  elseif name == "quit" then
+    S.loop = false
+  elseif name == "save" then
+    commitEdit()
+    saveConfig()
+    say(t("log_saved"))
+    goPage("overview")
+  elseif name == "reset" then
+    resetDefaults()
+  end
+  invalidate(nil)
+  S.dirty = true
+end
+
+local function machineLabel(index)
+  local proxy = S.machines[index]
+  if not proxy then return "#" .. tostring(index) end
+  return machineName(proxy) or ("#" .. tostring(index))
+end
+
+--- 机器页：选中某台（顺带把它滚进视野）
+local function selectMachine(index)
+  S.msel = clamp(index, 1, math.max(1, #S.machines))
+  local start = S.machineStarts[S.msel]
+  if start then S.mtop = start end
+  S.dirty = true
+end
+
+--- 机器页：把某台加入 / 移出「由本程序开关」的名单
+local function toggleManaged(index)
+  local proxy = S.machines[index]
+  if not proxy then return end
+  local address = proxyAddress(proxy)
+  if not address then return end
+
+  S.unmanaged[address] = (not S.unmanaged[address]) or nil
+  applyMachines(isActive())
+  refreshMachines()
+  say(tf("log_manage", machineLabel(index),
+      S.unmanaged[address] and t("manage_off") or t("manage_on")))
+  S.dirty = true
+end
+
+local function onTouch(x, y)
+  local act = hitTest(x, y)
+  if not act then return end
+
+  if act.type == "page" then
+    goPage(act.page)
+  elseif act.type == "machineselect" then
+    selectMachine(act.index)
+  elseif act.type == "machinetoggle" then
+    toggleManaged(act.index)
+  elseif act.type == "select" then
+    S.sel = act.index
+    invalidate("vats")
+    invalidate("detail")
+    invalidate("chart")
+  elseif act.type == "field" then
+    local field = FIELDS[act.index]
+    if S.edit and S.edit.field == act.index then
+      commitEdit()
+    else
+      commitEdit()
+      setField(act.index)
+      if isToggle(field) then
+        adjustField(1)
+      else
+        startEdit(act.index)
+      end
+    end
+    invalidate(nil)
+  elseif act.type == "action" then
+    action(act.name)
+  end
+  S.dirty = true
+end
+
+local function editKey(code, ch)
+  local edit = S.edit
+  if code == KEY.enter or ch == "\r" or ch == "\n" then
+    commitEdit()
+  elseif code == KEY.esc or ch == "\27" then
+    S.edit = nil
+  elseif code == KEY.back or ch == "\8" then
+    edit.fresh = false
+    edit.buf = edit.buf:sub(1, math.max(0, #edit.buf - 1))
+  elseif ch and ch:match("^%d$") then
+    if edit.fresh then
+      edit.buf = ch
+      edit.fresh = false
+    elseif #edit.buf < 10 then
+      edit.buf = edit.buf .. ch
+    end
+  elseif ch == "." and FIELDS[edit.field].key == "target_pct" then
+    if edit.fresh then
+      edit.buf = "0."
+      edit.fresh = false
+    elseif not edit.buf:find("%.") then
+      edit.buf = edit.buf .. ch
+    end
+  end
+  S.dirty = true
+end
+
+local function onKey(code, ch)
+  if S.page == "settings" then
+    if S.edit then
+      editKey(code, ch)
+      return
+    end
+    if code == KEY.esc then
+      goPage("overview")
+    elseif code == KEY.up then
+      setField(S.sfield - 1)
+    elseif code == KEY.down then
+      setField(S.sfield + 1)
+    elseif code == KEY.tab then
+      cyclePage(1)
+    elseif code == KEY.enter then
+      local field = FIELDS[S.sfield]
+      if isToggle(field) then
+        adjustField(1)
+      else
+        startEdit(S.sfield)
+      end
+      invalidate(nil)
+    elseif code == KEY.left then
+      adjustField(-1)
+      invalidate(nil)
+    elseif code == KEY.right then
+      adjustField(1)
+      invalidate(nil)
+    elseif ch == "s" or ch == "S" then
+      action("save")
+    elseif ch == "r" or ch == "R" then
+      action("reset")
+    elseif ch == "q" or ch == "Q" then
+      S.loop = false
+    end
+    return
+  end
+
+  if S.page == "machines" then
+    if code == KEY.esc then
+      goPage("overview")
+    elseif ch == "q" or ch == "Q" then
+      S.loop = false
+    elseif code == KEY.up then
+      selectMachine(S.msel - 1)
+    elseif code == KEY.down then
+      selectMachine(S.msel + 1)
+    elseif code == KEY.enter or ch == " " then
+      toggleManaged(S.msel)
+    elseif code == KEY.pgup then
+      S.mtop = math.max(1, S.mtop - 10)
+      S.dirty = true
+    elseif code == KEY.pgdn then
+      S.mtop = S.mtop + 10
+      S.dirty = true
+    elseif ch == "r" or ch == "R" then
+      refreshMachines()
+    elseif ch == "s" or ch == "S" then
+      goPage("settings")
+    end
+    return
+  end
+
+  if S.page == "help" then
+    if code == KEY.esc then
+      goPage("overview")
+    elseif ch == "q" or ch == "Q" then
+      S.loop = false
+    elseif code == KEY.tab then
+      cyclePage(1)
+    end
+    return
+  end
+
+  -- 总览页
+  if code == KEY.esc or ch == "q" or ch == "Q" then
+    S.loop = false
+    return
+  end
+  if code == KEY.tab then
+    cyclePage(1)
+    return
+  end
+
+  if code == KEY.up then
+    S.sel = clamp(S.sel - 1, 1, math.max(1, #S.transposers))
+    S.dirty = true
+  elseif code == KEY.down then
+    S.sel = clamp(S.sel + 1, 1, math.max(1, #S.transposers))
+    S.dirty = true
+  elseif code == KEY.pgup then
+    S.top = math.max(1, S.top - 5)
+    S.dirty = true
+  elseif code == KEY.pgdn then
+    S.top = S.top + 5
+    S.dirty = true
+  elseif code == KEY.enter then
+    if isActive() and S.transposers[S.sel] then
+      moveFluid(S.transposers[S.sel])
+    end
+  elseif ch == " " then
+    action("toggle")
+  elseif ch == "a" or ch == "A" then
+    action("move")
+  elseif ch == "r" or ch == "R" then
+    action("rescan")
+  elseif ch == "c" or ch == "C" then
+    action("clear")
+  elseif ch == "l" or ch == "L" then
+    S.lang = (S.lang == "zh") and "en" or "zh"
+    saveConfig()
+    invalidate(nil)
+  elseif ch == "s" or ch == "S" then
+    goPage("settings")
+    S.sfield = 1
+  elseif ch == "h" or ch == "H" then
+    goPage("help")
+  end
+end
+
+--=============================================================================
+-- 趋势采样 / 主循环
+--=============================================================================
+--- 每秒给每台都记一个点，切换机器时历史还在，不用重新攒
+local function sample()
+  local hist = S.hist
+  for _, tp in ipairs(S.transposers) do
+    local values = hist.data[tp.addr]
+    if not values then
+      values = {}
+      hist.data[tp.addr] = values
+    end
+    values[#values + 1] = (tp.cap > 0) and (tp.amount / tp.cap) or 0
+    while #values > hist.max do table.remove(values, 1) end
+  end
+end
+
+local function setupScreen()
+  W, H = gpu.getResolution()
+  ORIG_W, ORIG_H = W, H
+  if H < 16 then
+    local ok, maxW, maxH = pcall(gpu.maxResolution)
+    if ok and maxH and maxH > H then
+      pcall(gpu.setResolution, maxW, maxH)
+      W, H = gpu.getResolution()
+    end
+  end
+end
+
+local function main()
+  loadConfig()
+  setupScreen()
+  relayout(W, H)
+  setupRedstone()
+
+  detect()
+  refreshLevels()
+  applyMachines(isActive())
+  relayout(W, H)
+
+  local nextTick = computer.uptime() + 0.5
+  local nextUi = 0
+  local nextMachine = 0
+
+  render()
+
+  while S.loop do
+    local now = computer.uptime()
+    local wait = math.min(nextTick, nextUi) - now
+    if wait < 0.05 then wait = 0.05 end
+
+    local name, _, a2, a3 = event.pull(wait)
+
+    if name == "key_down" then
+      onKey(a3, keyChar(a2))
+      S.dirty = true
+    elseif name == "touch" then
+      onTouch(a2, a3)
+      S.dirty = true
+    elseif name == "redstone_changed" then
+      readRedstone()
+      S.dirty = true
+    elseif name == "screen_resized" then
+      W, H = gpu.getResolution()
+      relayout(W, H)
+      invalidate(nil)
+    elseif name == "interrupted" then
+      break
+    elseif name == "component_added" or name == "component_unavailable"
+        or name == "component_available" then
+      S.dirty = true
+    end
+
+    now = computer.uptime()
+
+    if now >= nextTick then
+      if isActive() then
+        moveFluid(nil)
+      else
+        refreshLevels()
+        sample()
+      end
+      nextTick = now + S.interval
+      S.dirty = true
+    elseif now >= nextUi then
+      refreshLevels()
+      sample()
+      -- 机器页停在上面时每 5 秒重读一次传感器文本
+      if S.page == "machines" and now >= nextMachine then
+        refreshMachines()
+        nextMachine = now + 5
+      end
+      nextUi = now + 1
+      S.dirty = true
+    end
+
+    local active = isActive()
+    if active ~= S.applied then
+      applyMachines(active)
+      say(active and t("log_resume") or t("log_pause"))
+    end
+
+    if S.dirty then
+      S.dirty = false
+      pcall(render)
+    end
+  end
+end
+
+--=============================================================================
+-- 启动 / 收尾
+--=============================================================================
+--- 退出时把屏幕和颜色恢复干净，否则 TUI 会留在屏幕上被 shell 提示符盖住
+local function cleanup()
+  pcall(applyMachines, true)
+
+  pcall(gpu.setResolution, ORIG_W, ORIG_H)
+  W, H = ORIG_W, ORIG_H
+
+  pcall(gpu.setBackground, 0x000000)
+  pcall(gpu.setForeground, 0xffffff)
+  pcall(gpu.fill, 1, 1, W, H, " ")
+
+  if ok_term and term then
+    pcall(term.clear)
+    pcall(term.setCursor, 1, 1)
+  end
+end
+
+local ok, err = pcall(main)
+local restored = #S.machines
+cleanup()
+
+if ok then
+  if restored > 0 then
+    print(tf("log_quit", restored))
+  else
+    print(t("log_quit_none"))
+  end
+else
+  print("运行出错: " .. tostring(err))
+end
