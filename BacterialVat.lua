@@ -212,7 +212,7 @@ local painter = Painter.new(gpu, THEME)
 --=============================================================================
 local CFG_PATH = "/home/BacterialVat.cfg"
 local RESERVE_PER = 1001            -- 半满时配方产出倍率上限
-local VERSION = "v2.6-gui"
+local VERSION = "v2.7-gui"
 
 local S = {
   -- 业务参数
@@ -365,6 +365,7 @@ local DICT = {
     log_lock_on    = "%s 的绑定已锁定（按 K 解锁）",
     log_lock_off   = "%s 的绑定已解锁",
     log_locked     = "%s 的绑定已锁定，先按 K 解锁",
+    log_all_taken  = "没有空闲的转运器：其余的已绑给别台机器（先解绑那台）",
     log_noside     = "转运器 %s 缺少输出仓或接口，已跳过",
     log_multi      = "%d 台转运器附近有多个 GT 仓，已取容量最大的一侧",
     log_redstone   = "红石端口已连接",
@@ -475,6 +476,7 @@ local DICT = {
     log_lock_on    = "%s link locked (K to unlock)",
     log_lock_off   = "%s link unlocked",
     log_locked     = "%s link is locked, press K first",
+    log_all_taken  = "no free transposer: the rest are linked to other machines",
     log_noside     = "transposer %s has no hatch/interface side",
     log_multi      = "%d transposer(s) see several GT hatches, took the largest",
     log_redstone   = "redstone port attached",
@@ -582,6 +584,9 @@ local function loadConfig()
     if type(cfg.bind) == "table" then
       S.bind = cfg.bind
     end
+    if type(cfg.locked) == "table" then
+      S.locked = cfg.locked
+    end
     if type(cfg.tparams) == "table" then
       S.tparams = cfg.tparams
     end
@@ -640,7 +645,8 @@ local function boundTransposer(machineAddr)
   return nil
 end
 
---- 机器页：给这台机器换绑转运器（循环：未绑定 → #1 → #2 …）
+--- 机器页：给这台机器换绑转运器（循环：未绑定 → 可选转运器 …）
+--- 已经绑给别人的转运器直接跳过，免得把别台（尤其是锁定的）的绑定抢走
 local function cycleBind(machineAddr, delta)
   if not machineAddr then return end
 
@@ -650,9 +656,19 @@ local function cycleBind(machineAddr, delta)
   end
 
   local choices = { false }
-  for _, tp in ipairs(S.transposers) do choices[#choices + 1] = tp.addr end
-  if #choices == 1 then
+  for _, tp in ipairs(S.transposers) do
+    local owner = S.bind[tp.addr]
+    if not owner or owner == machineAddr then
+      choices[#choices + 1] = tp.addr
+    end
+  end
+
+  if #S.transposers == 0 then
     say(t("log_no_transposer"))
+    return
+  end
+  if #choices == 1 then
+    say(t("log_all_taken"))
     return
   end
 
@@ -1886,7 +1902,8 @@ local HELP = {
     "  · 主机接上适配器就会自动变成「被接管」：暂停或无红石信号时，程序会把机器",
     "    面板上的「允许工作」关掉，退出时再打开。不想被它管的机器在这页按回车放行。",
     "  · 网络里如果还有别的 GT 机器，记得在机器页把它们放行，否则会被一起开关。",
-    "  · 锁定：按 K 锁住这台的绑定，之后 ←/→ 和自动绑定都不会动它（防止手滑改掉）。",
+    "  · 锁定：按 K 锁住这台的绑定，之后 ←/→ 不会动它（防止手滑改掉）。",
+    "  · 循环绑定会跳过「已绑给别台」的转运器，所以锁住的那台不会被别的机器抢走。",
     "",
     "【主机数据】",
     "  · 右下角显示「选中那台输出仓」绑定的培养缸的传感器原文（getSensorInformation）。",
@@ -1929,6 +1946,7 @@ local HELP = {
     "  work-allowed flag off, and quitting leaves them off (nobody is watching",
     "  the hatches then). Press enter on a machine here to leave it alone.",
     "  press K to lock a machine's link: left/right will skip it.",
+    "  cycling also skips transposers already linked to other machines.",
     "",
     "Machine data",
     "  the bottom-right panel shows the sensor text of the vat controller",
