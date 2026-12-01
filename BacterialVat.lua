@@ -212,7 +212,7 @@ local painter = Painter.new(gpu, THEME)
 --=============================================================================
 local CFG_PATH = "/home/BacterialVat.cfg"
 local RESERVE_PER = 1001            -- 半满时配方产出倍率上限
-local VERSION = "v2.5-gui"
+local VERSION = "v2.6-gui"
 
 local S = {
   -- 业务参数
@@ -235,6 +235,7 @@ local S = {
   -- 机器页
   machineLines = {},
   machineStarts = {},
+  machineRev   = 0,        -- 每次 refreshMachines 自增，用来触发重绘
   mtop         = 1,
   msel         = 1,
   unmanaged    = {},     -- [address] = true 表示这台不归本程序开关
@@ -246,7 +247,10 @@ local S = {
   top    = 1,
   sfield = 1,
   edit   = nil,
+  tparams = {},            -- [转运器 addr] = { recipe_out = n, interval = n } 单台覆盖
   bind   = {},             -- [转运器 addr] = 主机 addr
+  locked = {},             -- [主机 addr] = true：绑定锁定，禁止 ←/→ 与自动绑定
+  machineCoords = {},      -- [主机 addr] = { x, y, z }
   machineCache = {},       -- [主机 addr] = { lines = {...}, at = 时间 }
   dirty  = true,
   loop   = true,
@@ -262,7 +266,7 @@ local DICT = {
     tab_machines = "机器",
     tab_settings = "设置",
     tab_help     = "帮助",
-    hint_tabs    = "Tab 切页 · Q 退出",
+    hint_tabs    = "1-4 切页 · X 返回 · Q 退出",
 
     p_control    = "控制面板",
     p_vats       = "输出仓列表",
@@ -271,7 +275,7 @@ local DICT = {
     p_machine    = "主机数据",
     mach_unbound = "未绑定",
     mach_linked  = "→",
-    mach_bind_hint = "未绑定主机：到「机器」页选中培养缸，按 ←/→ 选转运器",
+    mach_bind_hint = "未绑定主机：到「机器」页选培养缸，←/→ 手动绑（机器页有坐标，方便对上号）",
     p_log        = "运行日志",
 
     lbl_state    = "状态",
@@ -315,27 +319,31 @@ local DICT = {
 
     empty_hint   = "没有检测到转运器，点「重扫设备」或按 R。",
     learn_none   = "学习中",
-    mach_hint    = "[R] 刷新 · ↑↓ 选择 · ←→ 绑定转运器 · 回车 接管 · E 导出",
+    mach_hint    = "[R] 刷新 · ↑↓ 选择 · ←→ 绑定 · K 锁定 · 回车 接管 · E 导出",
     mach_none    = "没有检测到 gt_machine：把适配器贴在培养缸主机上，再接进 OC 网络",
     mach_nosensor = "(这台机器没有 getSensorInformation)",
 
     set_head     = "参数设置",
     set_target   = "目标半满 (%)",
-    set_recipe   = "配方产出 (L/次)",
+    set_recipe   = "默认配方产出 (L)",
     set_reserve  = "预留方式",
     reserve_auto = "自动（按实测跳变）",
     reserve_manual = "手动（配方产出×1001）",
-    set_interval = "检测间隔 (s)",
+    set_interval = "默认检测间隔 (s)",
+    set_recipe_tp   = "本台配方产出",
+    set_interval_tp = "本台检测间隔",
+    tp_follow    = "跟随默认",
+    set_note_tp  = "「本台」两项只作用于总览里选中的那台；填 0 = 跟随默认",
     set_lang     = "界面语言",
     set_save     = "保存并返回",
     set_reset    = "恢复默认",
-    set_note1    = "预留量 = 配方产出 × 1001",
+    set_note1    = "预留量 = 配方产出 × 1001（按各自机器）",
     set_note2    = "阈值 = 输出仓容量 × 目标% - 预留量",
-    set_edit     = "正在输入：数字键输入，回车确认，Esc 取消",
-    set_nav      = "↑↓ 选择   ←→ 调整   回车 编辑   Esc 返回",
+    set_edit     = "正在输入：数字键输入，回车确认，X 取消",
+    set_nav      = "↑↓ 选择   ←→ 调整   回车 编辑   X 返回",
 
     help_title   = "帮助",
-    help_back    = "Esc 或点「总览」返回",
+    help_back    = "X 或点「总览」返回",
 
     log_detect     = "扫描到 %d 台转运器 / %d 台 GT 机器",
     log_none       = "未发现转运器，请检查连接后重扫",
@@ -343,7 +351,7 @@ local DICT = {
     log_pause      = "已暂停：机器停止工作并停止转运",
     log_resume     = "恢复运行",
     log_saved      = "参数已保存",
-    log_quit       = "已退出 · 已把 %d 台 GT 机器恢复为「允许工作」",
+    log_quit       = "已退出 · 已把 %d 台 GT 机器设为「禁止工作」",
     log_quit_none  = "已退出 · 没有连接 gt_machine（主机上没贴适配器？）",
     log_manage     = "%s %s",
     manage_on      = "已由本程序接管",
@@ -354,6 +362,9 @@ local DICT = {
     log_bind       = "转运器 %s 已绑定到 %s",
     log_unbind     = "%s 已解除与转运器的绑定",
     log_no_transposer = "还没有转运器，没法绑定",
+    log_lock_on    = "%s 的绑定已锁定（按 K 解锁）",
+    log_lock_off   = "%s 的绑定已解锁",
+    log_locked     = "%s 的绑定已锁定，先按 K 解锁",
     log_noside     = "转运器 %s 缺少输出仓或接口，已跳过",
     log_multi      = "%d 台转运器附近有多个 GT 仓，已取容量最大的一侧",
     log_redstone   = "红石端口已连接",
@@ -365,7 +376,7 @@ local DICT = {
     tab_machines = "Machines",
     tab_settings = "Setup",
     tab_help     = "Help",
-    hint_tabs    = "Tab pages - Q quit",
+    hint_tabs    = "1-4 pages - X back - Q quit",
 
     p_control    = "Control",
     p_vats       = "Output hatches",
@@ -374,7 +385,7 @@ local DICT = {
     p_machine    = "Machine data",
     mach_unbound = "unbound",
     mach_linked  = "->",
-    mach_bind_hint = "No machine bound: open Machines, pick the vat, use left/right to link a hatch",
+    mach_bind_hint = "No machine bound: open Machines and use left/right (coords shown there)",
     p_log        = "Log",
 
     lbl_state    = "State",
@@ -418,27 +429,31 @@ local DICT = {
 
     empty_hint   = "No transposer detected. Press R to rescan.",
     learn_none   = "learning",
-    mach_hint    = "[R] refresh - up/down select - left/right link - enter toggle - E export",
+    mach_hint    = "[R] refresh - up/down - left/right link - K lock - enter toggle - E export",
     mach_none    = "No gt_machine: attach an adapter to the vat controller and wire it into OC",
     mach_nosensor = "(no getSensorInformation on this machine)",
 
     set_head     = "Settings",
     set_target   = "Target fill (%)",
-    set_recipe   = "Recipe out (L)",
+    set_recipe   = "Default recipe out (L)",
     set_reserve  = "Reserve mode",
     reserve_auto = "auto (measured jumps)",
     reserve_manual = "manual (recipe x 1001)",
-    set_interval = "Period (s)",
+    set_interval = "Default period (s)",
+    set_recipe_tp   = "This vat: recipe out",
+    set_interval_tp = "This vat: period",
+    tp_follow    = "follow default",
+    set_note_tp  = "the two 'this vat' rows apply to the selected hatch; 0 = follow default",
     set_lang     = "Language",
     set_save     = "Save and back",
     set_reset    = "Defaults",
-    set_note1    = "reserve = recipe out x 1001",
+    set_note1    = "reserve = recipe out x 1001 (per machine)",
     set_note2    = "threshold = cap x target% - reserve",
-    set_edit     = "editing: digits, enter ok, esc cancel",
-    set_nav      = "up/down select  left/right adjust  enter edit  esc back",
+    set_edit     = "editing: digits, enter ok, X cancel",
+    set_nav      = "up/down select  left/right adjust  enter edit  X back",
 
     help_title   = "Help",
-    help_back    = "Esc or click Overview",
+    help_back    = "X or click Overview",
 
     log_detect     = "found %d transposers / %d GT machines",
     log_none       = "no transposer found, press R after fixing",
@@ -446,7 +461,7 @@ local DICT = {
     log_pause      = "paused: machines and transfer stopped",
     log_resume     = "resumed",
     log_saved      = "settings saved",
-    log_quit       = "bye - %d GT machine(s) set back to work-allowed",
+    log_quit       = "bye - %d GT machine(s) stopped (work disallowed)",
     log_quit_none  = "bye - no gt_machine connected (adapter missing?)",
     log_manage     = "%s %s",
     manage_on      = "now managed",
@@ -457,6 +472,9 @@ local DICT = {
     log_bind       = "%s linked to %s",
     log_unbind     = "%s unlinked",
     log_no_transposer = "no transposer to link",
+    log_lock_on    = "%s link locked (K to unlock)",
+    log_lock_off   = "%s link unlocked",
+    log_locked     = "%s link is locked, press K first",
     log_noside     = "transposer %s has no hatch/interface side",
     log_multi      = "%d transposer(s) see several GT hatches, took the largest",
     log_redstone   = "redstone port attached",
@@ -537,7 +555,9 @@ local function saveConfig()
       recipe_out = S.recipe_out,
       interval = S.interval,
       reserve_mode = S.reserve_mode,
+      tparams = S.tparams,
       bind = S.bind,
+      locked = S.locked,
     }))
     file:close()
   end)
@@ -561,6 +581,9 @@ local function loadConfig()
     end
     if type(cfg.bind) == "table" then
       S.bind = cfg.bind
+    end
+    if type(cfg.tparams) == "table" then
+      S.tparams = cfg.tparams
     end
   end)
 end
@@ -621,6 +644,11 @@ end
 local function cycleBind(machineAddr, delta)
   if not machineAddr then return end
 
+  if S.locked[machineAddr] then
+    say(tf("log_locked", machineNameByAddr(machineAddr)))
+    return
+  end
+
   local choices = { false }
   for _, tp in ipairs(S.transposers) do choices[#choices + 1] = tp.addr end
   if #choices == 1 then
@@ -665,6 +693,26 @@ local function refreshMachineCache(addr, at)
   S.machineCache[addr] = { lines = sensorLines(proxy), at = at or 0 }
 end
 
+--- GT 组件额外提供 getCoordinates（普通 OC 组件不一定有，取不到就返回 nil）
+local function proxyCoords(address)
+  if not address then return nil end
+  local ok, x, y, z = pcall(component.invoke, address, "getCoordinates")
+  if ok and type(x) == "number" and type(y) == "number" and type(z) == "number" then
+    return { x = x, y = y, z = z }
+  end
+  return nil
+end
+
+local function coordsText(c)
+  if not c then return "-" end
+  return string.format("%d,%d,%d", c.x, c.y, c.z)
+end
+
+local function tpCoordsText(tp)
+  if not tp or not tp.x then return "-" end
+  return string.format("%d,%d,%d", tp.x, tp.y, tp.z)
+end
+
 --- 把 getSensorInformation 的返回值（字符串或字符串数组）统一成行，并去掉颜色码
 function sensorLines(proxy)
   local out = {}
@@ -683,16 +731,32 @@ function sensorLines(proxy)
   return out
 end
 
---- 手动预留：配方产出 × 1001
-local function manualReserve()
-  return S.recipe_out * RESERVE_PER
+--- 每台的默认值（新接入、或没单独设过的转运器用这两个）
+local DEFAULT_RECIPE_OUT = 4
+local DEFAULT_INTERVAL = 15
+
+--- 这台的有效配方产出（没单独设过就用默认）
+local function recipeOutOf(tp)
+  if tp and tp.recipe_out then return tp.recipe_out end
+  return DEFAULT_RECIPE_OUT
+end
+
+--- 这台的有效检测间隔
+local function intervalOf(tp)
+  if tp and tp.interval then return tp.interval end
+  return DEFAULT_INTERVAL
+end
+
+--- 手动预留：配方产出 × 1001（按各自机器的产出算）
+local function manualReserve(tp)
+  return recipeOutOf(tp) * RESERVE_PER
 end
 
 --- 某一台的预留量：自动模式用实测跳变，没测到就退回手动值
 local function reserveFor(tp)
-  if S.reserve_mode == "manual" then return manualReserve() end
+  if S.reserve_mode == "manual" then return manualReserve(tp) end
   if tp and tp.reserve and tp.reserve > 0 then return tp.reserve end
-  return manualReserve()
+  return manualReserve(tp)
 end
 
 local function recompute()
@@ -733,13 +797,17 @@ function refreshMachines()
 
     starts[index] = #out + 1
     local bound = boundTransposer(address)
+    local locked = address and S.locked[address]
+    local coords = address and S.machineCoords[address]
+
     out[#out + 1] = {
-      text = string.format("%s #%d  %s%s  %s %s",
+      text = string.format("%s #%d  %s  (%s)  %s %s%s",
           managed and "[x]" or "[ ]", index, name or "gt_machine",
-          address and ("  " .. shortAddr(address)) or "",
+          coordsText(coords),
           t("mach_linked"),
-          bound and shortAddr(bound.addr) or "-"),
-      role = managed and "accent" or "muted",
+          bound and (shortAddr(bound.addr) .. "  (" .. tpCoordsText(bound) .. ")") or "-",
+          locked and "  [锁]" or ""),
+      role = (not managed) and "muted" or (locked and "warning" or "accent"),
       header = index,
     }
 
@@ -762,6 +830,7 @@ function refreshMachines()
 
   S.machineLines = out
   S.machineStarts = starts
+  S.machineRev = (S.machineRev or 0) + 1
   S.mtop = clamp(S.mtop, 1, math.max(1, #out))
   S.msel = clamp(S.msel, 1, math.max(1, #S.machines))
   S.dirty = true
@@ -787,7 +856,19 @@ local function detect()
         label = "", threshold = 0,
         -- 自动预留：从液位跳变反推「单次配方实际产出」
         prev = nil, jump = 0, deltas = {}, reserve = nil,
+        -- 坐标（GT 组件才有 getCoordinates，拿不到就是 nil）
+        x = nil, y = nil, z = nil,
       }
+
+      local coords = proxyCoords(address)
+      if coords then tp.x, tp.y, tp.z = coords.x, coords.y, coords.z end
+
+      -- 单台参数（没设过就跟随全局默认）
+      local params = S.tparams[address]
+      if params then
+        tp.recipe_out = params.recipe_out
+        tp.interval = params.interval
+      end
 
       local hatches, interfaces, others = {}, {}, {}
       for side = 0, 5 do
@@ -826,11 +907,13 @@ local function detect()
 
   S.machines = {}
   S.machineAddr = {}
+  S.machineCoords = {}
   for address in component.list("gt_machine") do
     local ok, proxy = pcall(component.proxy, address)
     if ok and proxy then
       S.machines[#S.machines + 1] = proxy
       S.machineAddr[proxy] = address
+      S.machineCoords[address] = proxyCoords(address)
     end
   end
 
@@ -855,6 +938,9 @@ local function detect()
     end
   end
   for _, tpAddr in ipairs(drop) do S.bind[tpAddr] = nil end
+  for machineAddr in pairs(S.locked) do
+    if not machineSet[machineAddr] then S.locked[machineAddr] = nil end
+  end
   S.machineCache = {}
 
   refreshMachines()
@@ -920,38 +1006,58 @@ local function isActive()
   return S.running and S.rs_ok
 end
 
---- 只转运 selected 指定的那一台（nil 表示全部）
+--- 转一台：把高过阈值的部分转到接口，返回实际转走的量
+local function transferOne(tp)
+  readLevel(tp)
+  if not (tp.in_side and tp.out_side and tp.amount > tp.threshold) then
+    tp.last = 0
+    return 0
+  end
+
+  local want = tp.amount - tp.threshold
+  pcall(tp.tran.transferFluid, tp.in_side, tp.out_side, want)
+
+  local ok, tank = pcall(tp.tran.getFluidInTank, tp.in_side, 1)
+  local actual = want
+  if ok and tank then
+    actual = tp.amount - (tonumber(tank.amount) or tp.amount)
+    if actual < 0 then actual = 0 end
+    tp.amount = tonumber(tank.amount) or tp.amount
+  end
+  tp.last = actual
+  return actual
+end
+
+--- 记账 + 写日志（只在真转走东西时调用）
+local function recordMove(moved)
+  if moved <= 0 then return end
+  S.totals.last = moved
+  S.totals.sum = S.totals.sum + moved
+  S.totals.ticks = S.totals.ticks + 1
+  say(tf("log_move", compact(moved), compact(S.totals.sum)))
+  S.dirty = true
+end
+
+--- 手动转运：only 指定的那一台，nil 表示全部
 local function moveFluid(only)
   local moved = 0
   for _, tp in ipairs(S.transposers) do
     if not only or tp == only then
-      readLevel(tp)
-      if tp.in_side and tp.out_side and tp.amount > tp.threshold then
-        local want = tp.amount - tp.threshold
-        pcall(tp.tran.transferFluid, tp.in_side, tp.out_side, want)
-        local ok, tank = pcall(tp.tran.getFluidInTank, tp.in_side, 1)
-        local actual = want
-        if ok and tank then
-          actual = tp.amount - (tonumber(tank.amount) or tp.amount)
-          if actual < 0 then actual = 0 end
-          tp.amount = tonumber(tank.amount) or tp.amount
-        end
-        tp.last = actual
-        moved = moved + actual
-      else
-        tp.last = 0
-      end
+      moved = moved + transferOne(tp)
     end
   end
-
-  S.totals.last = moved
-  S.totals.sum = S.totals.sum + moved
-  S.totals.ticks = S.totals.ticks + 1
-
-  if moved > 0 then
-    say(tf("log_move", compact(moved), compact(S.totals.sum)))
-  end
+  recordMove(moved)
   S.dirty = true
+end
+
+--- 最早该轮询的那台的时间（没有转运器时返回 nil）
+local function nextDueAt()
+  local soonest
+  for _, tp in ipairs(S.transposers) do
+    local at = tp.nextAt or 0
+    if not soonest or at < soonest then soonest = at end
+  end
+  return soonest
 end
 
 local function readRedstone()
@@ -1160,17 +1266,20 @@ local function controlComponent(p)
 
   local function fingerprint()
     local st, rs = stateText(), redstoneText()
+    local tp = S.transposers[S.sel]
     return table.concat({
       S.lang, box.w, box.h, S.running and "1" or "0", S.rs_ok and "1" or "0",
-      tostring(S.redstone ~= nil), st, rs, S.reserve_mode,
+      tostring(S.redstone ~= nil), st, rs, S.reserve_mode, tostring(S.sel),
       string.format("%.2f", S.target_pct), tostring(S.interval),
+      tostring(intervalOf(tp)), tostring(tp and tp.recipe_out or false),
       tostring(learnedReserve()), tostring(S.totals.sum), tostring(S.totals.ticks),
     }, "\x1f")
   end
 
   local function reserveText()
+    local tp = S.transposers[S.sel]
     if S.reserve_mode == "manual" then
-      return "手动 " .. compact(manualReserve()) .. " L"
+      return "手动 " .. compact(manualReserve(tp)) .. " L"
     end
     local learned = learnedReserve()
     if learned > 0 then return "自动 " .. compact(learned) .. " L" end
@@ -1185,11 +1294,12 @@ local function controlComponent(p)
 
     local st, stRole = stateText()
     local rs, rsRole = redstoneText()
+    local tp = S.transposers[S.sel]
     local rows = {
       { t("lbl_state"), st, stRole },
       { t("lbl_redstone"), rs, rsRole },
       { t("lbl_target"), string.format("%.2f%%", S.target_pct), "text" },
-      { t("lbl_interval"), fmt(S.interval) .. " s", "text" },
+      { t("lbl_interval"), fmt(intervalOf(tp)) .. " s" .. ((tp and tp.interval) and " *" or ""), "text" },
       { t("lbl_reserve"), reserveText(), "text" },
       { t("lbl_total"), string.format("%s L ×%s", compact(S.totals.sum), fmt(S.totals.ticks)), "accent" },
     }
@@ -1412,10 +1522,14 @@ local function detailComponent(p)
       return (innerW >= 60) and fmt(v) or compact(v)
     end
 
-    p:text(innerX, y, string.format("%s %s  ·  %s %s  ·  %s→%s",
+    local sideText = string.format("%s→%s",
+        tostring(tp.in_side or "-"), tostring(tp.out_side or "-"))
+    if tp.x then sideText = sideText .. "  @" .. tpCoordsText(tp) end
+
+    p:text(innerX, y, string.format("%s %s  ·  %s %s  ·  %s",
         t("det_cap"), num(tp.cap),
         t("det_thr"), num(tp.threshold),
-        tostring(tp.in_side or "-"), tostring(tp.out_side or "-")), "text", "surface", innerW)
+        sideText), "text", "surface", innerW)
     y = y + 1
 
     if y <= box.y + box.h - 2 then
@@ -1537,7 +1651,7 @@ local function machinesComponent(p)
     end
     return table.concat({
       S.lang, box.w, box.h, S.mtop, S.msel, tostring(#S.machineLines),
-      tostring(#S.machines), tostring(managed),
+      tostring(#S.machines), tostring(managed), tostring(S.machineRev),
     }, "\x1f")
   end
 
@@ -1597,8 +1711,16 @@ local FIELDS = {
   { key = "reserve_mode", label = "set_reserve" },
   { key = "recipe_out",   label = "set_recipe",   step = 1,    min = 1,  max = 99999 },
   { key = "interval",     label = "set_interval", step = 1,    min = 1,  max = 600 },
+  -- 下面两个只作用于「总览里选中的那台」，0 = 跟随上面的默认值
+  { key = "recipe_out",   label = "set_recipe_tp",   step = 1, min = 0, max = 99999, scope = "tp" },
+  { key = "interval",     label = "set_interval_tp", step = 1, min = 0, max = 600,   scope = "tp" },
   { key = "lang",         label = "set_lang" },
 }
+
+--- 当前选中的转运器（单台参数用）
+local function selectedTransposer()
+  return S.transposers[S.sel]
+end
 
 --- 这两个字段是「左右切换」的，不弹输入框
 local function isToggle(field)
@@ -1606,6 +1728,18 @@ local function isToggle(field)
 end
 
 local function fieldValue(field)
+  if field.scope == "tp" then
+    local tp = selectedTransposer()
+    if not tp then return "-" end
+    local value = tp[field.key]
+    if field.key == "recipe_out" then
+      if value and value > 0 then return fmt(value) .. " L" end
+      return string.format("%s %s L", t("tp_follow"), fmt(S.recipe_out))
+    end
+    if value and value > 0 then return fmt(value) .. " s" end
+    return string.format("%s %s s", t("tp_follow"), fmt(S.interval))
+  end
+
   if field.key == "target_pct" then return string.format("%.2f %%", S.target_pct) end
   if field.key == "recipe_out" then return fmt(S.recipe_out) .. " L" end
   if field.key == "interval" then return fmt(S.interval) .. " s" end
@@ -1617,8 +1751,31 @@ local function fieldValue(field)
 end
 
 local function fieldRaw(field)
+  if field.scope == "tp" then
+    local tp = selectedTransposer()
+    if not tp then return "0" end
+    return tostring(tp[field.key] or 0)
+  end
   if field.key == "target_pct" then return string.format("%.2f", S.target_pct) end
   return tostring(S[field.key])
+end
+
+--- 写单台参数：0 表示清掉覆盖、跟随默认
+local function setTpParam(tp, key, value)
+  if not tp then return end
+  if value and value > 0 then
+    tp[key] = value
+  else
+    tp[key] = nil
+  end
+
+  local entry = S.tparams[tp.addr]
+  if not entry then
+    entry = {}
+    S.tparams[tp.addr] = entry
+  end
+  entry[key] = value and value > 0 and value or nil
+  if next(entry) == nil then S.tparams[tp.addr] = nil end
 end
 
 --- 居中卡片：设置页和帮助页不要铺满整屏，大屏幕上更好看
@@ -1631,18 +1788,23 @@ local function cardRect(preferredW, preferredH)
 end
 
 local function settingsComponent(p)
-  local box = cardRect(78, 14)
+  local box = cardRect(78, 17)
   if not box or box.w < 30 or box.h < 8 then return nil end
 
   local function fingerprint()
-    local parts = { S.lang, box.w, box.h, tostring(S.sfield) }
+    local parts = { S.lang, box.w, box.h, tostring(S.sfield), tostring(S.sel) }
     for _, field in ipairs(FIELDS) do parts[#parts + 1] = fieldValue(field) end
     parts[#parts + 1] = S.edit and ("e:" .. S.edit.buf) or "n"
     return table.concat(parts, "\x1f")
   end
 
   local function draw(ctx)
-    p:panel(box, t("set_head"))
+    local tp = selectedTransposer()
+    local head = t("set_head")
+    if tp then
+      head = string.format("%s  · #%d %s", head, S.sel, shortAddr(tp.addr))
+    end
+    p:panel(box, head)
     local innerX = box.x + 2
     local innerW = box.w - 4
     local labelW = math.min(22, math.floor(innerW * 0.42))
@@ -1670,6 +1832,9 @@ local function settingsComponent(p)
     local noteY = y + 1
     p:text(innerX, noteY, t("set_note1"), "muted", "surface", innerW)
     p:text(innerX, noteY + 1, t("set_note2"), "muted", "surface", innerW)
+    if noteY + 2 < box.y + box.h - 4 then
+      p:text(innerX, noteY + 2, t("set_note_tp"), "muted", "surface", innerW)
+    end
 
     local buttonY = math.min(box.y + box.h - 3, noteY + 3)
     local halfW = math.max(9, math.floor((innerW - 1) / 2))
@@ -1708,31 +1873,37 @@ local HELP = {
     "  · 阈值 = 输出仓容量 × 目标% - 预留量。",
     "  · 预留量默认「自动」：机器每出一批货液位会跳一次，跳多少就是这批产量，",
     "    程序取最近几次的最大值当预留，比写死「配方产出 × 1001」更贴合实际倍率。",
+    "  · 配方产出和检测间隔都能按台单独设（设置页下面两项，作用于总览选中的那台），",
+    "    没填就跟随默认值；每台到点才转，互不干扰。",
     "  · 目标 50% 时产出倍率最高（1001 倍），可用区间约 48.42%~51.58%。",
     "  · 不间断运行时，常态液位应略低于半满，给下一批产物留位置。",
     "",
     "【机器页】",
-    "  · 用适配器把培养缸主机接进 OC 网络后，这里会列出每台机器的名称和",
+    "  · 用适配器把培养缸主机接进 OC 网络后，这里会列出每台机器的坐标、名称和",
     "    getSensorInformation() 的原文（GT 的 info 文本），可以看主机到底报了哪些字段。",
     "  · 配方产出量一般不在传感器文本里（那套文本是 GT 的 info 面板内容），",
     "    所以预留量靠实测跳变，而不是读主机。",
     "  · 主机接上适配器就会自动变成「被接管」：暂停或无红石信号时，程序会把机器",
     "    面板上的「允许工作」关掉，退出时再打开。不想被它管的机器在这页按回车放行。",
     "  · 网络里如果还有别的 GT 机器，记得在机器页把它们放行，否则会被一起开关。",
+    "  · 锁定：按 K 锁住这台的绑定，之后 ←/→ 和自动绑定都不会动它（防止手滑改掉）。",
     "",
     "【主机数据】",
     "  · 右下角显示「选中那台输出仓」绑定的培养缸的传感器原文（getSensorInformation）。",
-    "  · 绑定方法：切到「机器」页，↑↓ 选中培养缸，←/→ 挑转运器；绑定会存进 cfg，重启还在。",
+    "  · 绑定方法：机器页 ↑↓ 选中培养缸，←/→ 挑转运器（两边坐标都显示，方便对上号）。",
+    "  · 绑定会存进 cfg，重启还在；按 K 锁定后 ←/→ 不会动它。",
     "  · 没绑定时这里显示提示；机器不报传感器内容时会写明。",
     "",
     "【操作】",
-    "  · 点行选中、点按钮执行；Tab 切页 / ↑↓ 选行 / 空格 暂停 / Q 退出。",
+    "  · 1/2/3/4 直接跳页（总览/机器/设置/帮助），[ ] 前后翻，X 返回总览，Q 退出。",
+    "  · Esc 和 Tab 在游戏里被终端占用，所以没有绑任何功能。",
+    "  · 点行选中、点按钮执行；↑↓ 选行、空格 暂停。",
     "  · 按 R 重新扫描（新接入转运器后必须重扫）。",
     "  · 设置页改完自动存到 /home/BacterialVat.cfg。",
     "",
     "【注意】",
     "  · 堆叠多台时，检测间隔建议不超过配方时间的一半。",
-    "  · 程序退出时会把所有 GT 机器恢复为「允许工作」。",
+    "  · 程序退出时会把接管的机器设为「禁止工作」：没人管输出仓了，继续产只会堆满。",
   },
   en = {
     "Bacterial Vat automation - OC console",
@@ -1747,23 +1918,28 @@ local HELP = {
     "  threshold out. threshold = cap * target% - reserve.",
     "  reserve is learned: each craft makes the level jump, and the jump",
     "  size is that batch's output. max of the last few jumps is used.",
+    "  recipe output and period can be set per vat (settings page, bottom two",
+    "  rows); 0 means follow the default. each vat runs on its own timer.",
     "  peak output near 50% fill (1001x), usable 48.42%..51.58%.",
     "",
     "Machines page",
     "  with an adapter on the vat controller, this page lists each machine's",
-    "  name and raw getSensorInformation() text.",
+    "  coordinates, name and raw getSensorInformation() text.",
     "  Machines are taken over automatically: pause / no redstone turns their",
-    "  work-allowed flag off, and quitting turns it back on. Press enter on a",
-    "  machine here to leave it alone. Release any other GT machine on the net.",
+    "  work-allowed flag off, and quitting leaves them off (nobody is watching",
+    "  the hatches then). Press enter on a machine here to leave it alone.",
+    "  press K to lock a machine's link: left/right will skip it.",
     "",
     "Machine data",
     "  the bottom-right panel shows the sensor text of the vat controller",
     "  bound to the selected output hatch.",
-    "  to bind: open Machines, select the vat with up/down, pick a hatch with",
-    "  left/right. the binding is saved in the config.",
+    "  bind: pick the vat with up/down, then left/right to cycle a hatch",
+    "  (coordinates are shown on both sides to help you match them up).",
+    "  the binding is saved in the config; K locks it against accidental changes.",
     "",
     "Keys",
-    "  tab pages / up-down select / space pause / R rescan / Q quit.",
+    "  1/2/3/4 jump pages, [ ] cycle, X back to overview, Q quit.",
+    "  Esc and Tab are swallowed by the in-game terminal, so they do nothing.",
     "  settings are stored in /home/BacterialVat.cfg.",
   },
 }
@@ -1895,14 +2071,26 @@ local function commitEdit()
   if not S.edit then return end
   local field = FIELDS[S.edit.field]
   local value = tonumber(S.edit.buf)
+
   if field and value then
     value = clamp(value, field.min, field.max)
-    S[field.key] = value
-    if field.key == "interval" then S.interval = math.floor(value) end
-    if field.key == "target_pct" then
-      S.target_pct = math.floor(value * 100 + 0.5) / 100
+
+    if field.scope == "tp" then
+      local tp = selectedTransposer()
+      if tp then
+        if field.key == "interval" then value = math.floor(value) end
+        setTpParam(tp, field.key, value)
+        recompute()
+      end
+    else
+      S[field.key] = value
+      if field.key == "interval" then S.interval = math.floor(value) end
+      if field.key == "target_pct" then
+        S.target_pct = math.floor(value * 100 + 0.5) / 100
+      end
+      recompute()
     end
-    recompute()
+
     saveConfig()
     say(t("log_saved"))
   end
@@ -1916,6 +2104,14 @@ local function resetDefaults()
   S.interval = 15
   S.lang = "zh"
   S.reserve_mode = "auto"
+
+  -- 选中的那台也退回默认（清掉单台覆盖）
+  local tp = selectedTransposer()
+  if tp then
+    setTpParam(tp, "recipe_out", 0)
+    setTpParam(tp, "interval", 0)
+  end
+
   recompute()
   saveConfig()
   say(t("log_saved"))
@@ -1925,11 +2121,24 @@ end
 local function adjustField(delta)
   local field = FIELDS[S.sfield]
   if not field then return end
+
   if field.key == "lang" then
     S.lang = (S.lang == "zh") and "en" or "zh"
     saveConfig()
   elseif field.key == "reserve_mode" then
     S.reserve_mode = (S.reserve_mode == "auto") and "manual" or "auto"
+    recompute()
+    saveConfig()
+  elseif field.scope == "tp" then
+    local tp = selectedTransposer()
+    if not tp then
+      S.dirty = true
+      return
+    end
+    local current = tp[field.key] or 0
+    local value = clamp(current + delta * field.step, field.min, field.max)
+    if field.key == "interval" then value = math.floor(value) end
+    setTpParam(tp, field.key, value)
     recompute()
     saveConfig()
   else
@@ -1966,6 +2175,12 @@ local function cyclePage(delta)
   end
   index = ((index - 1 + delta) % #PAGE_ORDER) + 1
   goPage(PAGE_ORDER[index])
+end
+
+--- 数字键 1..4 直接跳页
+local function jumpPage(index)
+  local name = PAGE_ORDER[index]
+  if name then goPage(name) end
 end
 
 local function action(name)
@@ -2014,6 +2229,17 @@ local function selectedMachineAddr()
   return nil
 end
 
+--- 机器页：锁定 / 解锁某台机器的绑定（锁定后 ←/→ 与自动绑定都不动它）
+local function toggleLock(machineAddr)
+  if not machineAddr then return end
+  S.locked[machineAddr] = (not S.locked[machineAddr]) or nil
+  saveConfig()
+  refreshMachines()
+  say(tf(S.locked[machineAddr] and "log_lock_on" or "log_lock_off",
+      machineNameByAddr(machineAddr)))
+  S.dirty = true
+end
+
 --- 机器页：把某台加入 / 移出「由本程序开关」的名单
 local function toggleManaged(index)
   local proxy = S.machines[index]
@@ -2036,13 +2262,18 @@ local function exportSensors()
 
   put(string.format("# BacterialVat %s sensor dump", VERSION))
   put("# " .. os.date("%Y-%m-%d %H:%M:%S"))
+  put(string.format("cfg: target=%.2f reserve=%s default_recipe=%d default_interval=%d",
+      S.target_pct, S.reserve_mode, S.recipe_out, S.interval))
   put("")
   put(string.format("machines = %d", #S.machines))
   for index, proxy in ipairs(S.machines) do
-    put(string.format("[%d] %s  %s  managed=%s", index,
+    local address = proxyAddress(proxy)
+    put(string.format("[%d] %s  %s  managed=%s locked=%s coords=%s", index,
         machineName(proxy) or "?",
-        proxyAddress(proxy) or "?",
-        tostring(isManaged(proxy))))
+        address or "?",
+        tostring(isManaged(proxy)),
+        tostring(address and S.locked[address] or false),
+        coordsText(address and S.machineCoords[address])))
     local info = sensorLines(proxy)
     if #info == 0 then
       put("    <no getSensorInformation>")
@@ -2054,9 +2285,12 @@ local function exportSensors()
   put("")
   put(string.format("transposers = %d", #S.transposers))
   for index, tp in ipairs(S.transposers) do
-    put(string.format("[%d] %s in=%s out=%s cap=%d amount=%d thr=%d jump=%d",
+    put(string.format("[%d] %s in=%s out=%s cap=%d amount=%d thr=%d jump=%d coords=%s bound=%s recipe=%s period=%s",
         index, tp.addr, tostring(tp.in_side), tostring(tp.out_side),
-        tp.cap, tp.amount, tp.threshold, tp.jump or 0))
+        tp.cap, tp.amount, tp.threshold, tp.jump or 0,
+        tpCoordsText(tp), S.bind[tp.addr] or "-",
+        tp.recipe_out and tostring(tp.recipe_out) or "-",
+        tp.interval and tostring(tp.interval) or "-"))
   end
 
   local path = "/home/BacterialVat-sensors.txt"
@@ -2108,7 +2342,7 @@ local function editKey(code, ch)
   local edit = S.edit
   if code == KEY.enter or ch == "\r" or ch == "\n" then
     commitEdit()
-  elseif code == KEY.esc or ch == "\27" then
+  elseif ch == "x" or ch == "X" or code == KEY.esc or ch == "\27" then
     S.edit = nil
   elseif code == KEY.back or ch == "\8" then
     edit.fresh = false
@@ -2132,19 +2366,35 @@ local function editKey(code, ch)
 end
 
 local function onKey(code, ch)
+  -- 编辑中先交给 editKey（数字键要进输入框）
+  if S.edit then
+    editKey(code, ch)
+    return
+  end
+
+  -- 全局键：1..4 跳页 · [ ] 前后翻 · X 回总览 · Q 退出
+  if ch == "1" or ch == "2" or ch == "3" or ch == "4" then
+    jumpPage(tonumber(ch))
+    return
+  end
+  if ch == "[" or ch == "]" then
+    cyclePage(ch == "]" and 1 or -1)
+    return
+  end
+  if ch == "x" or ch == "X" then
+    if S.page ~= "overview" then goPage("overview") end
+    return
+  end
+  if ch == "q" or ch == "Q" or code == KEY.esc then
+    S.loop = false
+    return
+  end
+
   if S.page == "settings" then
-    if S.edit then
-      editKey(code, ch)
-      return
-    end
-    if code == KEY.esc then
-      goPage("overview")
-    elseif code == KEY.up then
+    if code == KEY.up then
       setField(S.sfield - 1)
     elseif code == KEY.down then
       setField(S.sfield + 1)
-    elseif code == KEY.tab then
-      cyclePage(1)
     elseif code == KEY.enter then
       local field = FIELDS[S.sfield]
       if isToggle(field) then
@@ -2163,18 +2413,12 @@ local function onKey(code, ch)
       action("save")
     elseif ch == "r" or ch == "R" then
       action("reset")
-    elseif ch == "q" or ch == "Q" then
-      S.loop = false
     end
     return
   end
 
   if S.page == "machines" then
-    if code == KEY.esc then
-      goPage("overview")
-    elseif ch == "q" or ch == "Q" then
-      S.loop = false
-    elseif code == KEY.up then
+    if code == KEY.up then
       selectMachine(S.msel - 1)
     elseif code == KEY.down then
       selectMachine(S.msel + 1)
@@ -2188,6 +2432,8 @@ local function onKey(code, ch)
       invalidate(nil)
     elseif code == KEY.enter or ch == " " then
       toggleManaged(S.msel)
+    elseif ch == "k" or ch == "K" then
+      toggleLock(selectedMachineAddr())
     elseif code == KEY.pgup then
       S.mtop = math.max(1, S.mtop - 10)
       S.dirty = true
@@ -2198,33 +2444,15 @@ local function onKey(code, ch)
       refreshMachines()
     elseif ch == "e" or ch == "E" then
       exportSensors()
-    elseif ch == "s" or ch == "S" then
-      goPage("settings")
     end
     return
   end
 
   if S.page == "help" then
-    if code == KEY.esc then
-      goPage("overview")
-    elseif ch == "q" or ch == "Q" then
-      S.loop = false
-    elseif code == KEY.tab then
-      cyclePage(1)
-    end
     return
   end
 
   -- 总览页
-  if code == KEY.esc or ch == "q" or ch == "Q" then
-    S.loop = false
-    return
-  end
-  if code == KEY.tab then
-    cyclePage(1)
-    return
-  end
-
   if code == KEY.up then
     S.sel = clamp(S.sel - 1, 1, math.max(1, #S.transposers))
     S.dirty = true
@@ -2291,7 +2519,6 @@ local function main()
   end
   relayout(W, H)
 
-  local nextTick = computer.uptime() + 0.5
   local nextUi = 0
   local nextMachine = 0
 
@@ -2299,7 +2526,8 @@ local function main()
 
   while S.loop do
     local now = computer.uptime()
-    local wait = math.min(nextTick, nextUi) - now
+    local due = isActive() and (nextDueAt() or nextUi) or nextUi
+    local wait = math.min(due, nextUi) - now
     if wait < 0.05 then wait = 0.05 end
 
     local name, _, a2, a3 = event.pull(wait)
@@ -2326,15 +2554,19 @@ local function main()
 
     now = computer.uptime()
 
-    if now >= nextTick then
-      if isActive() then
-        moveFluid(nil)
-      else
-        refreshLevels()
+    -- 每台按自己的间隔到点就转，互不影响
+    if isActive() then
+      local moved = 0
+      for _, tp in ipairs(S.transposers) do
+        if now >= (tp.nextAt or 0) then
+          moved = moved + transferOne(tp)
+          tp.nextAt = now + intervalOf(tp)
+        end
       end
-      nextTick = now + S.interval
-      S.dirty = true
-    elseif now >= nextUi then
+      if moved > 0 then recordMove(moved) end
+    end
+
+    if now >= nextUi then
       refreshLevels()
       -- 机器页停在上面时每 5 秒重读一次传感器文本
       if S.page == "machines" and now >= nextMachine then
@@ -2368,9 +2600,10 @@ end
 --=============================================================================
 -- 启动 / 收尾
 --=============================================================================
---- 退出时把屏幕和颜色恢复干净，否则 TUI 会留在屏幕上被 shell 提示符盖住
+--- 退出：先把被接管的机器停下来，再清屏还原颜色
+--- （程序不在跑了就没人管输出仓，让机器继续产只会在仓里堆满、白白掉效率）
 local function cleanup()
-  pcall(applyMachines, true)
+  pcall(applyMachines, false)
 
   pcall(gpu.setResolution, ORIG_W, ORIG_H)
   W, H = ORIG_W, ORIG_H
@@ -2386,12 +2619,12 @@ local function cleanup()
 end
 
 local ok, err = pcall(main)
-local restored = #S.machines
+local stopped = #S.machines
 cleanup()
 
 if ok then
-  if restored > 0 then
-    print(tf("log_quit", restored))
+  if stopped > 0 then
+    print(tf("log_quit", stopped))
   else
     print(t("log_quit_none"))
   end
