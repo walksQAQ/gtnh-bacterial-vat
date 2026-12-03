@@ -212,7 +212,7 @@ local painter = Painter.new(gpu, THEME)
 --=============================================================================
 local CFG_PATH = "/home/BacterialVat.cfg"
 local RESERVE_PER = 1001            -- 半满时配方产出倍率上限
-local VERSION = "v2.7-gui"
+local VERSION = "v2.8-gui"
 
 local S = {
   -- 业务参数
@@ -232,10 +232,18 @@ local S = {
   logs        = {},
   totals      = { last = 0, sum = 0, ticks = 0 },
 
-  -- 机器页
+  -- 机器页 / 主机数据用
   machineLines = {},
   machineStarts = {},
   machineRev   = 0,        -- 每次 refreshMachines 自增，用来触发重绘
+
+  -- ME 网络（通过 ME 接口的 OC 组件读）
+  netAddr     = nil,
+  netAmounts  = {},
+  netTotal    = 0,
+  netPower    = nil,
+  netPowerMax = nil,
+  netAt       = nil,
   mtop         = 1,
   msel         = 1,
   unmanaged    = {},     -- [address] = true 表示这台不归本程序开关
@@ -266,7 +274,7 @@ local DICT = {
     tab_machines = "机器",
     tab_settings = "设置",
     tab_help     = "帮助",
-    hint_tabs    = "1-4 切页 · X 返回 · Q 退出",
+    hint_tabs    = "1-4 切页 · F 分组 · G 组内套用 · X 返回 · Q 退出",
 
     p_control    = "控制面板",
     p_vats       = "输出仓列表",
@@ -283,6 +291,7 @@ local DICT = {
     lbl_target   = "目标",
     lbl_interval = "间隔",
     lbl_reserve  = "预留",
+    reserve_host = "主机",
     lbl_total    = "累计",
 
     st_run       = "运行中",
@@ -301,6 +310,13 @@ local DICT = {
 
     hdr_no       = "序",
     hdr_addr     = "转运器",
+    hdr_fluid    = "流体",
+    group_unknown = "未识别",
+    group_empty  = "这个分组里没有转运器了，按 F 切回全部",
+    log_group    = "分组筛选：%s（%d 台）",
+    log_group_all = "分组筛选：全部",
+    log_group_apply = "已把选中那台的参数套用到「%s」组的 %d 台",
+    log_group_nothing = "选中那台没有单独参数（都在跟随默认），没有可套用的",
     hdr_bar      = "输出仓液位",
     hdr_bar_short = "液位",
     hdr_pct      = "占比",
@@ -315,6 +331,13 @@ local DICT = {
     det_side     = "方向",
     det_last     = "上次",
     det_jump     = "实测",
+    det_network  = "网络",
+    det_net_limit = "上限",
+    stall_tag    = "仓满·已停机",
+    net_full_tag = "网络到上限·已停机",
+    lbl_production = "产量",
+    lbl_expected   = "预期",
+    lbl_scanner    = "扫描仪",
     det_none     = "列表为空：把转运器贴在输出仓与 ME 二合一接口之间，再按 R 重扫",
 
     empty_hint   = "没有检测到转运器，点「重扫设备」或按 R。",
@@ -332,6 +355,8 @@ local DICT = {
     set_interval = "默认检测间隔 (s)",
     set_recipe_tp   = "本台配方产出",
     set_interval_tp = "本台检测间隔",
+    set_net_limit   = "网络存量上限",
+    tp_off       = "关闭",
     tp_follow    = "跟随默认",
     set_note_tp  = "「本台」两项只作用于总览里选中的那台；填 0 = 跟随默认",
     set_lang     = "界面语言",
@@ -366,6 +391,14 @@ local DICT = {
     log_lock_off   = "%s 的绑定已解锁",
     log_locked     = "%s 的绑定已锁定，先按 K 解锁",
     log_all_taken  = "没有空闲的转运器：其余的已绑给别台机器（先解绑那台）",
+    log_stall      = "%s 的输出仓转不出去（%s），已停掉 %s",
+    log_stall_nomachine = "%s 的输出仓转不出去，但这台没绑主机，停不了",
+    log_unstall    = "%s 又能转了，恢复这台机器",
+    log_net_limit  = "%s 网络里已有 %s L（上限 %s），已停掉 %s",
+    log_net_limit_nomachine = "%s 网络里已有 %s L（到上限了），但这台没绑主机，停不了",
+    log_net_resume = "%s 网络降到 %s L，恢复这台机器",
+    stall_nopower  = "ME 网络没电",
+    stall_full     = "AE 满了或接口堵了，网络里 %s",
     log_noside     = "转运器 %s 缺少输出仓或接口，已跳过",
     log_multi      = "%d 台转运器附近有多个 GT 仓，已取容量最大的一侧",
     log_redstone   = "红石端口已连接",
@@ -377,7 +410,7 @@ local DICT = {
     tab_machines = "Machines",
     tab_settings = "Setup",
     tab_help     = "Help",
-    hint_tabs    = "1-4 pages - X back - Q quit",
+    hint_tabs    = "1-4 pages - F group - G apply to group - X back - Q quit",
 
     p_control    = "Control",
     p_vats       = "Output hatches",
@@ -394,6 +427,7 @@ local DICT = {
     lbl_target   = "Target",
     lbl_interval = "Period",
     lbl_reserve  = "Reserve",
+    reserve_host = "vat",
     lbl_total    = "Total",
 
     st_run       = "RUNNING",
@@ -412,6 +446,13 @@ local DICT = {
 
     hdr_no       = "#",
     hdr_addr     = "Transposer",
+    hdr_fluid    = "Fluid",
+    group_unknown = "unknown",
+    group_empty  = "this group is empty, press F for all",
+    log_group    = "group filter: %s (%d vats)",
+    log_group_all = "group filter: all",
+    log_group_apply = "applied the selected vat's params to %d vats in %s",
+    log_group_nothing = "the selected vat has no per-vat params to apply",
     hdr_bar      = "Hatch level",
     hdr_bar_short = "Level",
     hdr_pct      = "Fill",
@@ -426,6 +467,13 @@ local DICT = {
     det_side     = "Sides",
     det_last     = "Last",
     det_jump     = "Observed",
+    det_network  = "net",
+    det_net_limit = "limit",
+    stall_tag    = "hatch full - machine off",
+    net_full_tag = "net limit reached - off",
+    lbl_production = "prod",
+    lbl_expected   = "expected",
+    lbl_scanner    = "scanner",
     det_none     = "Empty: attach a transposer between hatch and ME interface, then press R",
 
     empty_hint   = "No transposer detected. Press R to rescan.",
@@ -443,6 +491,8 @@ local DICT = {
     set_interval = "Default period (s)",
     set_recipe_tp   = "This vat: recipe out",
     set_interval_tp = "This vat: period",
+    set_net_limit   = "Network fluid limit",
+    tp_off       = "off",
     tp_follow    = "follow default",
     set_note_tp  = "the two 'this vat' rows apply to the selected hatch; 0 = follow default",
     set_lang     = "Language",
@@ -477,6 +527,14 @@ local DICT = {
     log_lock_off   = "%s link unlocked",
     log_locked     = "%s link is locked, press K first",
     log_all_taken  = "no free transposer: the rest are linked to other machines",
+    log_stall      = "%s cannot drain (%s), stopped %s",
+    log_stall_nomachine = "%s cannot drain, but it has no bound machine to stop",
+    log_unstall    = "%s drains again, machine resumed",
+    log_net_limit  = "%s network holds %s L (limit %s), stopped %s",
+    log_net_limit_nomachine = "%s network holds %s L (limit reached), no bound machine",
+    log_net_resume = "%s network dropped to %s L, machine resumed",
+    stall_nopower  = "ME network has no power",
+    stall_full     = "AE full or interface blocked, %s in network",
     log_noside     = "transposer %s has no hatch/interface side",
     log_multi      = "%d transposer(s) see several GT hatches, took the largest",
     log_redstone   = "redstone port attached",
@@ -542,6 +600,8 @@ local say    -- 前置声明，detect / moveFluid 里要用
 local relayout
 local invalidate
 local sensorLines
+local prettySensorLine
+local bioVatInfo
 
 --=============================================================================
 -- 配置存取
@@ -596,9 +656,37 @@ end
 --=============================================================================
 -- 业务：设备扫描
 --=============================================================================
+--- 已知的 info key → 人话
+--- GT 的 info 面板是「键\值」，某些条目（尤其 Bartworks 的）在中文语言下没有翻译，
+--- 就会把键名原样显示出来，比如 BW.infoData.BioVat.production.fmt\200
+local SENSOR_LABELS = {
+  ["GT5U.multiblock.scanner.efficiency"]        = { zh = "扫描仪效率", en = "Scanner efficiency" },
+  ["BW.infoData.BioVat.production.fmt"]         = { zh = "产量", en = "Production" },
+  ["BW.infoData.BioVat.expectedProduction.fmt"] = { zh = "预期产量", en = "Expected production" },
+}
+
+--- 机器名也可能是个 key，而且大小写不定（实测是 bw.biovat）
+local MACHINE_ALIASES = {
+  ["bw.biovat"] = { zh = "细菌培养缸", en = "Bacterial Vat" },
+}
+
+local function aliasFor(name)
+  local lower = tostring(name or ""):lower()
+  local alias = MACHINE_ALIASES[lower]
+  if alias then return alias end
+  if lower:find("biovat", 1, true) then
+    return { zh = "细菌培养缸", en = "Bacterial Vat" }
+  end
+  return nil
+end
+
 local function machineName(proxy)
   local ok, name = pcall(proxy.getName)
-  if ok and type(name) == "string" and name ~= "" then return name end
+  if ok and type(name) == "string" and name ~= "" then
+    local alias = aliasFor(name)
+    if alias then return alias[S.lang] or alias.zh end
+    return name
+  end
   return nil
 end
 
@@ -699,14 +787,25 @@ local function cycleBind(machineAddr, delta)
 end
 
 --- 刷新某台机器的传感器缓存（主机数据面板用）
+--- 同时存一份原文，用来抠产量之类的数值
 local function refreshMachineCache(addr, at)
   if not addr then return end
   local proxy = machineProxyByAddr(addr)
   if not proxy then
-    S.machineCache[addr] = { lines = {}, at = at or 0 }
+    S.machineCache[addr] = { lines = {}, raw = {}, at = at or 0 }
     return
   end
-  S.machineCache[addr] = { lines = sensorLines(proxy), at = at or 0 }
+
+  local raw = sensorLines(proxy, true)
+  local pretty = {}
+  for index, line in ipairs(raw) do pretty[index] = prettySensorLine(line) end
+
+  S.machineCache[addr] = {
+    lines = pretty,
+    raw = raw,
+    info = bioVatInfo(raw),
+    at = at or 0,
+  }
 end
 
 --- GT 组件额外提供 getCoordinates（普通 OC 组件不一定有，取不到就返回 nil）
@@ -729,14 +828,44 @@ local function tpCoordsText(tp)
   return string.format("%d,%d,%d", tp.x, tp.y, tp.z)
 end
 
+--- 把已知的 key 行翻成人话（未知 key 原样保留）
+--- GT 用 `键\值`，分隔符可能是 1 个或多个反斜杠
+function prettySensorLine(line)
+  local key, value = line:match("^([%w%._]+)\\+(.*)$")
+  if not key then return line end
+  local entry = SENSOR_LABELS[key]
+  if not entry then return line end
+  return string.format("%s: %s", entry[S.lang] or entry.zh, value)
+end
+
+--- 从原始行里抠出培养缸上报的几个数（有就返回，没有就 nil）
+function bioVatInfo(lines)
+  local info = {}
+  for _, line in ipairs(lines or {}) do
+    local production = line:match("^BW%.infoData%.BioVat%.production%.fmt\\+([%d,%.]+)")
+    if production then info.production = tonumber((production:gsub(",", ""))) end
+
+    local expected = line:match("^BW%.infoData%.BioVat%.expectedProduction%.fmt\\+([%d,%.]+)")
+    if expected then info.expected = tonumber((expected:gsub(",", ""))) end
+
+    local efficiency = line:match("^GT5U%.multiblock%.scanner%.efficiency\\+([%d,%.]+)")
+    if efficiency then info.efficiency = tonumber((efficiency:gsub(",", ""))) end
+  end
+  if next(info) == nil then return nil end
+  return info
+end
+
 --- 把 getSensorInformation 的返回值（字符串或字符串数组）统一成行，并去掉颜色码
-function sensorLines(proxy)
+--- raw = true 时返回原始键值（导出用），否则把已知 key 翻成人话
+function sensorLines(proxy, raw)
   local out = {}
   local ok, info = pcall(proxy.getSensorInformation)
   if not ok or info == nil then return out end
 
   local function push(value)
-    out[#out + 1] = tostring(value):gsub("§.", "")
+    local line = tostring(value):gsub("§.", "")
+    if not raw then line = prettySensorLine(line) end
+    out[#out + 1] = line
   end
 
   if type(info) == "string" then
@@ -768,9 +897,33 @@ local function manualReserve(tp)
   return recipeOutOf(tp) * RESERVE_PER
 end
 
---- 某一台的预留量：自动模式用实测跳变，没测到就退回手动值
+--- 主机上报的「当前产量」：绑定的机器在 getSensorInformation 里报的 production。
+--- 它会随输出仓液位（也就是倍率）变化，理论上正是阈值里要减掉的那一批产量。
+--- 但要加个护栏：上报值必须明显小于「目标液位」，否则算出来阈值 <= 0，
+--- 每次都会把仓抽空（实测遇到过 production 比实际批次大两个数量级的情况）。
+local function hostProduction(tp)
+  local addr = tp and S.bind[tp.addr]
+  if not addr then return nil end
+
+  local entry = S.machineCache[addr]
+  local value = entry and entry.info and entry.info.production
+  if type(value) ~= "number" or value <= 0 then return nil end
+
+  local cap = (tp and tp.cap) or 0
+  local limit = cap * S.target_pct / 100 * 0.9
+  if cap > 0 and value > limit then return nil end
+
+  return value
+end
+
+--- 某一台的预留量
+--- 自动模式优先级：主机上报的产量 > 实测跳变 > 配方产出 × 1001
 local function reserveFor(tp)
   if S.reserve_mode == "manual" then return manualReserve(tp) end
+
+  local host = hostProduction(tp)
+  if host then return host end
+
   if tp and tp.reserve and tp.reserve > 0 then return tp.reserve end
   return manualReserve(tp)
 end
@@ -884,6 +1037,7 @@ local function detect()
       if params then
         tp.recipe_out = params.recipe_out
         tp.interval = params.interval
+        tp.net_limit = params.net_limit
       end
 
       local hatches, interfaces, others = {}, {}, {}
@@ -959,6 +1113,16 @@ local function detect()
   end
   S.machineCache = {}
 
+  -- 找 ME 接口的 OC 组件（AE2 的 me_interface，或 GTNH 二合一接口的 fluid_interface）
+  S.netAddr = nil
+  for addr, kind in component.list() do
+    if kind == "me_interface" or kind == "fluid_interface" then
+      S.netAddr = addr
+      break
+    end
+  end
+  S.netAmounts, S.netTotal, S.netAt = {}, 0, nil
+
   refreshMachines()
   S.dirty = true
 end
@@ -976,6 +1140,7 @@ local function readLevel(tp)
 
   local amount = tonumber(tank.amount) or 0
   if tank.label then tp.label = tank.label end
+  if tank.name then tp.fluidName = tank.name end
 
   -- 液位自己上涨 = 产出了一批。跳变量就是这一批的实际产量，
   -- 正好是阈值公式里要减掉的那一项，比「配方产出 × 1001」更贴合实际倍率。
@@ -1009,10 +1174,39 @@ local function refreshLevels()
   for _, tp in ipairs(S.transposers) do readLevel(tp) end
 end
 
+--- 这台机器是不是被「输出仓满」停掉的（任意一个绑到它的转运器处于满仓停机状态）
+local function stalledFor(machineAddr)
+  if not machineAddr then return false end
+  for tpAddr, bound in pairs(S.bind) do
+    if bound == machineAddr then
+      local tp = transposerByAddr(tpAddr)
+      if tp and tp.stalled then return true end
+    end
+  end
+  return false
+end
+
+--- 这台机器是不是被「网络存量上限」停掉的
+local function netLimitedFor(machineAddr)
+  if not machineAddr then return false end
+  for tpAddr, bound in pairs(S.bind) do
+    if bound == machineAddr then
+      local tp = transposerByAddr(tpAddr)
+      if tp and tp.netFull then return true end
+    end
+  end
+  return false
+end
+
 local function applyMachines(on)
   for _, proxy in ipairs(S.machines) do
     if isManaged(proxy) then
-      pcall(proxy.setWorkAllowed, on)
+      local addr = proxyAddress(proxy)
+      -- 全局要开，但这台的仓满了转不出去 / 网络到上限了，就单独把它停掉
+      local allow = on
+      if allow and stalledFor(addr) then allow = false end
+      if allow and netLimitedFor(addr) then allow = false end
+      pcall(proxy.setWorkAllowed, allow)
     end
   end
   S.applied = on
@@ -1022,11 +1216,15 @@ local function isActive()
   return S.running and S.rs_ok
 end
 
+--- 想转却一点都转不出去 = 目标收不下（AE 满 / 接口堵）
+local STALL_LIMIT = 3
+
 --- 转一台：把高过阈值的部分转到接口，返回实际转走的量
 local function transferOne(tp)
   readLevel(tp)
   if not (tp.in_side and tp.out_side and tp.amount > tp.threshold) then
     tp.last = 0
+    tp.stallCount = 0
     return 0
   end
 
@@ -1041,7 +1239,152 @@ local function transferOne(tp)
     tp.amount = tonumber(tank.amount) or tp.amount
   end
   tp.last = actual
+
+  if actual > 0 then
+    tp.stallCount = 0
+  else
+    tp.stallCount = (tp.stallCount or 0) + 1
+  end
+
   return actual
+end
+
+--- ME 网络里的流体名统一成小写、去掉 gregtech: 前缀
+local function normFluidName(name)
+  if not name then return nil end
+  return (tostring(name):lower():gsub("^gregtech:", ""))
+end
+
+--- 读一次 ME 网络里的流体存量 + 电量（要求 ME 接口暴露 OC 组件 me_interface / fluid_interface）
+--- AE2 的 OC 接口只给「存量」，没有容量/剩余空间，所以满没满还得看转不转得动
+local function refreshNetwork(now)
+  if not S.netAddr then return end
+
+  local ok, list = pcall(component.invoke, S.netAddr, "getFluidsInNetwork")
+  if ok and type(list) == "table" then
+    local map, total = {}, 0
+    for _, item in ipairs(list) do
+      if type(item) == "table" then
+        local amount = tonumber(item.size or item.amount) or 0
+        local name = normFluidName(item.name)
+        if name then map[name] = (map[name] or 0) + amount end
+        -- 也按显示名记一份：有些机器只给 label 不给注册名
+        if item.label then
+          map["@" .. tostring(item.label):lower()] = amount
+        end
+        total = total + amount
+      end
+    end
+    S.netAmounts = map
+    S.netTotal = total
+  end
+
+  -- 网络没电时 AE 一样不收东西，停机时能区分「没电」和「满了」
+  local okPower, stored = pcall(component.invoke, S.netAddr, "getStoredPower")
+  if okPower and type(stored) == "number" then S.netPower = stored end
+  local okMax, maxStored = pcall(component.invoke, S.netAddr, "getMaxStoredPower")
+  if okMax and type(maxStored) == "number" then S.netPowerMax = maxStored end
+
+  S.netAt = now or 0
+end
+
+--- 这台转运器里的流体在 ME 网络里有多少（读不到就 nil）
+local function netAmountFor(tp)
+  if not tp or not S.netAt then return nil end
+
+  local name = normFluidName(tp.fluidName)
+  if name and S.netAmounts[name] then return S.netAmounts[name] end
+
+  if tp.label and tp.label ~= "" then
+    local byLabel = S.netAmounts["@" .. tostring(tp.label):lower()]
+    if byLabel then return byLabel end
+  end
+
+  -- 名字对不上（标签 vs 注册名）时，网络里只有一种流体就用它
+  local count, only = 0, nil
+  for _, amount in pairs(S.netAmounts) do
+    count = count + 1
+    only = amount
+  end
+  if count == 1 then return only end
+
+  return nil
+end
+
+--- 网络存量上限：到了就停这台机器，降回 95% 再放开（避免在阈值附近反复开关）
+local function updateNetLimits()
+  local changed = false
+
+  for _, tp in ipairs(S.transposers) do
+    local limit = tp.net_limit
+
+    if limit and limit > 0 then
+      local amount = netAmountFor(tp)
+      if amount then
+        local machineAddr = S.bind[tp.addr]
+
+        if not tp.netFull and amount >= limit then
+          tp.netFull = true
+          changed = true
+          if machineAddr then
+            say(tf("log_net_limit", shortAddr(tp.addr), compact(amount),
+                compact(limit), machineNameByAddr(machineAddr)))
+          else
+            say(tf("log_net_limit_nomachine", shortAddr(tp.addr), compact(amount)))
+          end
+        elseif tp.netFull and amount <= limit * 0.95 then
+          tp.netFull = false
+          changed = true
+          say(tf("log_net_resume", shortAddr(tp.addr), compact(amount)))
+        end
+      end
+    elseif tp.netFull then
+      tp.netFull = nil
+      changed = true
+    end
+  end
+
+  if changed then
+    applyMachines(isActive())
+    S.dirty = true
+  end
+end
+
+--- 满仓轮询：连续几次想转却转不出去就停这台机器，能转了再放开
+local function updateStalls()
+  local changed = false
+
+  for _, tp in ipairs(S.transposers) do
+    local count = tp.stallCount or 0
+
+    if not tp.stalled and count >= STALL_LIMIT then
+      tp.stalled = true
+      changed = true
+      local machineAddr = S.bind[tp.addr]
+      local network = netAmountFor(tp)
+      -- 网络没电也会表现成「转不出去」，日志里分开说
+      local reason
+      if S.netPower and S.netPower <= 0 then
+        reason = t("stall_nopower")
+      else
+        reason = tf("stall_full", network and (compact(network) .. " L") or "-")
+      end
+      if machineAddr then
+        say(tf("log_stall", shortAddr(tp.addr), reason, machineNameByAddr(machineAddr)))
+      else
+        say(tf("log_stall_nomachine", shortAddr(tp.addr)))
+      end
+    elseif tp.stalled and count == 0 then
+      tp.stalled = false
+      changed = true
+      say(tf("log_unstall", shortAddr(tp.addr)))
+    end
+  end
+
+  if changed then
+    applyMachines(isActive())
+    S.dirty = true
+  end
 end
 
 --- 记账 + 写日志（只在真转走东西时调用）
@@ -1063,6 +1406,7 @@ local function moveFluid(only)
     end
   end
   recordMove(moved)
+  updateStalls()
   S.dirty = true
 end
 
@@ -1288,6 +1632,7 @@ local function controlComponent(p)
       tostring(S.redstone ~= nil), st, rs, S.reserve_mode, tostring(S.sel),
       string.format("%.2f", S.target_pct), tostring(S.interval),
       tostring(intervalOf(tp)), tostring(tp and tp.recipe_out or false),
+      tostring(hostProduction(tp) or false),
       tostring(learnedReserve()), tostring(S.totals.sum), tostring(S.totals.ticks),
     }, "\x1f")
   end
@@ -1297,6 +1642,8 @@ local function controlComponent(p)
     if S.reserve_mode == "manual" then
       return "手动 " .. compact(manualReserve(tp)) .. " L"
     end
+    local host = hostProduction(tp)
+    if host then return t("reserve_host") .. " " .. compact(host) .. " L" end
     local learned = learnedReserve()
     if learned > 0 then return "自动 " .. compact(learned) .. " L" end
     return "自动 " .. t("learn_none")
@@ -1373,52 +1720,152 @@ end
 -- 组件：输出仓列表
 --=============================================================================
 local function columnLayout(innerW)
-  -- 窄屏先砍掉地址列（详情面板里还有完整地址），把宽度让给液位条
+  -- 窄屏先砍列：地址 → 流体 → 阈值/本次，宽度让给液位条
   local hasAddr = innerW >= 56
+  local hasFluid = innerW >= 104
   local hasThr = innerW >= 74
   local hasLast = innerW >= 94
   local widths = {
     no = 3,
-    addr = hasAddr and 9 or 0,
+    addr = hasAddr and 8 or 0,
+    fluid = hasFluid and 12 or 0,
     pct = 7,
     amt = 16,
     thr = hasThr and 12 or 0,
     last = hasLast and 10 or 0,
   }
   widths.hasAddr = hasAddr
-  local fixed = widths.no + widths.addr + widths.pct + widths.amt
+  widths.hasFluid = hasFluid
+  local fixed = widths.no + widths.addr + widths.fluid + widths.pct + widths.amt
                 + widths.thr + widths.last + 3
   widths.bar = math.max(8, innerW - fixed)
   return widths
 end
 
+--=============================================================================
+-- 分组：按流体类型归组，筛选显示 + 组内批量管理
+--=============================================================================
+--- 分组键：按输出仓里的流体显示名分组，读不到就归到「未识别」
+local function groupKeyOf(tp)
+  local label = tp and tp.label
+  if label and label ~= "" then return label end
+  return t("group_unknown")
+end
+
+--- 当前筛选下可见的「原始下标」列表（选中行 / 滚动都按这个列表算）
+local function viewIndices()
+  local out = {}
+  for index, tp in ipairs(S.transposers) do
+    if not S.groupFilter or groupKeyOf(tp) == S.groupFilter then
+      out[#out + 1] = index
+    end
+  end
+  return out
+end
+
+--- 分组汇总（按出现顺序）
+local function groupSummary()
+  local order, map = {}, {}
+  for _, tp in ipairs(S.transposers) do
+    local key = groupKeyOf(tp)
+    local entry = map[key]
+    if not entry then
+      entry = { key = key, count = 0, amount = 0, cap = 0, last = 0 }
+      map[key] = entry
+      order[#order + 1] = entry
+    end
+    entry.count = entry.count + 1
+    entry.amount = entry.amount + (tp.amount or 0)
+    entry.cap = entry.cap + (tp.cap or 0)
+    if tp.last and tp.last > 0 then entry.last = entry.last + tp.last end
+  end
+  return order, map
+end
+
+local function vatsRowCount()
+  local box = LAYOUT.vats
+  if not box then return 1 end
+  return math.max(1, box.h - 3)
+end
+
+--- 在「可见视图」里上下移动选中行（会跟着滚动）
+local function moveSelection(delta)
+  local view = viewIndices()
+  if #view == 0 then return end
+
+  local pos = 1
+  for index, raw in ipairs(view) do
+    if raw == S.sel then pos = index break end
+  end
+
+  pos = clamp(pos + delta, 1, #view)
+  S.sel = view[pos]
+
+  local rows = vatsRowCount()
+  if pos < S.top then S.top = pos end
+  if pos > S.top + rows - 1 then S.top = pos - rows + 1 end
+  S.dirty = true
+end
+
+--- 切换分组筛选：全部 → 组1 → 组2 … → 全部
+local function cycleGroupFilter()
+  local groups = groupSummary()
+  local current = S.groupFilter
+  local nextKey
+
+  if not current then
+    nextKey = groups[1] and groups[1].key or nil
+  else
+    local found = false
+    for _, entry in ipairs(groups) do
+      if found then nextKey = entry.key break end
+      if entry.key == current then found = true end
+    end
+  end
+
+  S.groupFilter = nextKey
+  S.top = 1
+  local view = viewIndices()
+  if #view > 0 then S.sel = view[1] end
+
+  S.dirty = true
+  say(nextKey and tf("log_group", nextKey, #view) or t("log_group_all"))
+end
+
 local function vatsComponent(p)
   local box = LAYOUT.vats
   if not box or box.w < 20 or box.h < 4 then return nil end
-
   local innerX = box.x + 2
   local innerW = box.w - 4
   local cols = columnLayout(innerW)
-  local rowCount = math.max(1, box.h - 3)
-  S.top = clamp(S.top, 1, math.max(1, #S.transposers - rowCount + 1))
+  local rowCount = vatsRowCount()
+  local view = viewIndices()
+  S.top = clamp(S.top, 1, math.max(1, #view - rowCount + 1))
 
   local function fingerprint()
     local parts = {
-      S.lang, box.w, box.h, S.top, S.sel,
+      S.lang, box.w, box.h, S.top, S.sel, tostring(S.groupFilter),
       string.format("%.2f", S.target_pct), tostring(S.recipe_out),
     }
     for _, tp in ipairs(S.transposers) do
       parts[#parts + 1] = table.concat({
         tp.addr, tostring(tp.amount), tostring(tp.cap),
         tostring(tp.threshold), tostring(tp.last), tostring(tp.in_side),
-        tostring(tp.out_side),
+        tostring(tp.stalled), tostring(tp.out_side), tp.label,
       }, ":")
     end
     return table.concat(parts, "\x1f")
   end
 
   local function draw(ctx)
-    p:panel(box, string.format("%s  (%d)", t("p_vats"), #S.transposers))
+    local title
+    if S.groupFilter then
+      title = string.format("%s · %s (%d/%d)", t("p_vats"), S.groupFilter,
+          #view, #S.transposers)
+    else
+      title = string.format("%s  (%d)", t("p_vats"), #S.transposers)
+    end
+    p:panel(box, title)
 
     local y = box.y + 1
     p:text(innerX, y, t("hdr_no"), "muted", "surface", cols.no)
@@ -1426,7 +1873,11 @@ local function vatsComponent(p)
     if cols.addr > 0 then
       p:text(xAddr, y, t("hdr_addr"), "muted", "surface", cols.addr)
     end
-    local xBar = xAddr + cols.addr
+    local xFluid = xAddr + cols.addr
+    if cols.fluid > 0 then
+      p:text(xFluid, y, " " .. t("hdr_fluid"), "muted", "surface", cols.fluid)
+    end
+    local xBar = xFluid + cols.fluid
     p:text(xBar, y, (cols.bar >= 12) and t("hdr_bar") or t("hdr_bar_short"),
         "muted", "surface", cols.bar)
     local xPct = xBar + cols.bar
@@ -1447,9 +1898,14 @@ local function vatsComponent(p)
       p:text(innerX, y + 1, t("empty_hint"), "warning", "surface", innerW)
       return
     end
+    if #view == 0 then
+      p:text(innerX, y + 1, t("group_empty"), "warning", "surface", innerW)
+      return
+    end
 
-    for index = S.top, count do
+    for pos = S.top, #view do
       if y > box.y + box.h - 2 then break end
+      local index = view[pos]
       local tp = S.transposers[index]
       local selected = (index == S.sel)
       local bg = selected and "cellSelected" or "surface"
@@ -1458,6 +1914,9 @@ local function vatsComponent(p)
       p:text(innerX, y, string.format("%2d", index), selected and "accent" or "muted", bg, cols.no)
       if cols.addr > 0 then
         p:text(xAddr, y, shortAddr(tp.addr), "text", bg, cols.addr)
+      end
+      if cols.fluid > 0 then
+        p:text(xFluid, y, " " .. (tp.label ~= "" and tp.label or "-"), "text", bg, cols.fluid)
       end
 
       local ratio = (tp.cap > 0) and (tp.amount / tp.cap) or 0
@@ -1471,7 +1930,10 @@ local function vatsComponent(p)
             mark <= filled and fillRole(tp) or "barTrack")
       end
 
-      p:text(xPct, y, string.format("%5.1f%%", ratio * 100), fillRole(tp), bg, cols.pct)
+      local pctText = string.format("%5.1f%%", ratio * 100)
+      local stopped = tp.stalled or tp.netFull
+      if stopped then pctText = pctText .. "!" end
+      p:text(xPct, y, pctText, stopped and "danger" or fillRole(tp), bg, cols.pct)
       p:text(xAmt, y, compact(tp.amount) .. "/" .. compact(tp.cap), "text", bg, cols.amt)
       if cols.thr > 0 then
         p:text(xThr, y, compact(tp.threshold), "muted", bg, cols.thr)
@@ -1489,9 +1951,9 @@ local function vatsComponent(p)
       y = y + 1
     end
 
-    if count > rowCount then
+    if #view > rowCount then
       local hint = string.format("%d-%d/%d ", S.top,
-          math.min(count, S.top + rowCount - 1), count)
+          math.min(#view, S.top + rowCount - 1), #view)
       p:textRight(2, box.y, box.w - 4, hint, "muted", "surface")
     end
   end
@@ -1514,7 +1976,8 @@ local function detailComponent(p)
     return table.concat({
       S.lang, box.w, tp.addr, tostring(tp.amount), tostring(tp.cap),
       tostring(tp.threshold), tostring(tp.in_side), tostring(tp.out_side),
-      tostring(tp.last), tp.label,
+      tostring(tp.last), tp.label, tostring(tp.stalled),
+      tostring(netAmountFor(tp) or ""),
     }, "\x1f")
   end
 
@@ -1530,8 +1993,15 @@ local function detailComponent(p)
     end
 
     local ratio = (tp.cap > 0) and (tp.amount / tp.cap) or 0
-    p:text(innerX, y, string.format("#%d  %s   %s", S.sel, tostring(tp.addr),
-        (tp.label ~= "" and tp.label or "-")), "accent", "surface", innerW)
+    local header = string.format("#%d  %s   %s", S.sel, tostring(tp.addr),
+        (tp.label ~= "" and tp.label or "-"))
+
+    local tags = {}
+    if tp.stalled then tags[#tags + 1] = t("stall_tag") end
+    if tp.netFull then tags[#tags + 1] = t("net_full_tag") end
+    if #tags > 0 then header = header .. "   " .. table.concat(tags, " · ") end
+
+    p:text(innerX, y, header, (#tags > 0) and "danger" or "accent", "surface", innerW)
     y = y + 1
 
     local function num(v)
@@ -1550,9 +2020,17 @@ local function detailComponent(p)
 
     if y <= box.y + box.h - 2 then
       local jump = (tp.jump and tp.jump > 0) and num(tp.jump) or "-"
-      p:text(innerX, y, string.format("%s %s (%.1f%%)  ·  %s %s",
+      local network = netAmountFor(tp)
+      local text = string.format("%s %s (%.1f%%)  ·  %s %s",
           t("det_amt"), num(tp.amount), ratio * 100,
-          t("det_jump"), jump), "muted", "surface", innerW)
+          t("det_jump"), jump)
+      if network then
+        text = text .. "  ·  " .. t("det_network") .. " " .. num(network) .. " L"
+      end
+      if tp.net_limit and tp.net_limit > 0 then
+        text = text .. "  ·  " .. t("det_net_limit") .. " " .. num(tp.net_limit) .. " L"
+      end
+      p:text(innerX, y, text, "muted", "surface", innerW)
     end
   end
 
@@ -1601,6 +2079,26 @@ local function machineDataComponent(p)
     if #lines == 0 then
       p:text(innerX, y, t("mach_nosensor"), "muted", "surface", innerW)
       return
+    end
+
+    -- 先把主机自己报的产量/效率抽出来单独显示（比一长串 key 好读）
+    local info = entry and entry.info
+    if info then
+      local parts = {}
+      if info.production then
+        parts[#parts + 1] = t("lbl_production") .. " " .. fmt(info.production) .. " L"
+      end
+      -- 预期和实际一样时就不重复显示了
+      if info.expected and info.expected ~= info.production then
+        parts[#parts + 1] = t("lbl_expected") .. " " .. fmt(info.expected) .. " L"
+      end
+      if info.efficiency then
+        parts[#parts + 1] = t("lbl_scanner") .. " " .. fmt(info.efficiency) .. "%"
+      end
+      if #parts > 0 and y <= bottom then
+        p:text(innerX, y, table.concat(parts, "  ·  "), "success", "surface", innerW)
+        y = y + 1
+      end
     end
 
     for _, line in ipairs(lines) do
@@ -1727,9 +2225,10 @@ local FIELDS = {
   { key = "reserve_mode", label = "set_reserve" },
   { key = "recipe_out",   label = "set_recipe",   step = 1,    min = 1,  max = 99999 },
   { key = "interval",     label = "set_interval", step = 1,    min = 1,  max = 600 },
-  -- 下面两个只作用于「总览里选中的那台」，0 = 跟随上面的默认值
+  -- 下面三个只作用于「总览里选中的那台」，0 = 关闭 / 跟随默认
   { key = "recipe_out",   label = "set_recipe_tp",   step = 1, min = 0, max = 99999, scope = "tp" },
   { key = "interval",     label = "set_interval_tp", step = 1, min = 0, max = 600,   scope = "tp" },
+  { key = "net_limit",    label = "set_net_limit",   step = 1000, min = 0, max = 999999999, scope = "tp" },
   { key = "lang",         label = "set_lang" },
 }
 
@@ -1748,6 +2247,11 @@ local function fieldValue(field)
     local tp = selectedTransposer()
     if not tp then return "-" end
     local value = tp[field.key]
+
+    if field.key == "net_limit" then
+      if value and value > 0 then return compact(value) .. " L" end
+      return t("tp_off")
+    end
     if field.key == "recipe_out" then
       if value and value > 0 then return fmt(value) .. " L" end
       return string.format("%s %s L", t("tp_follow"), fmt(S.recipe_out))
@@ -1794,6 +2298,34 @@ local function setTpParam(tp, key, value)
   if next(entry) == nil then S.tparams[tp.addr] = nil end
 end
 
+--- 组内批量管理：把选中那台的三项单台参数套用到「同流体」的所有台
+local function applyGroupParams()
+  local source = S.transposers[S.sel]
+  if not source then return end
+
+  if not (source.recipe_out or source.interval or source.net_limit) then
+    say(t("log_group_nothing"))
+    return
+  end
+
+  local key = groupKeyOf(source)
+  local count = 0
+  for _, tp in ipairs(S.transposers) do
+    if tp ~= source and groupKeyOf(tp) == key then
+      setTpParam(tp, "recipe_out", source.recipe_out or 0)
+      setTpParam(tp, "interval", source.interval or 0)
+      setTpParam(tp, "net_limit", source.net_limit or 0)
+      count = count + 1
+    end
+  end
+
+  saveConfig()
+  recompute()
+  updateNetLimits()
+  S.dirty = true
+  say(tf("log_group_apply", key, count))
+end
+
 --- 居中卡片：设置页和帮助页不要铺满整屏，大屏幕上更好看
 local function cardRect(preferredW, preferredH)
   local cw = math.min(W - 2, preferredW)
@@ -1804,7 +2336,7 @@ local function cardRect(preferredW, preferredH)
 end
 
 local function settingsComponent(p)
-  local box = cardRect(78, 17)
+  local box = cardRect(78, 19)
   if not box or box.w < 30 or box.h < 8 then return nil end
 
   local function fingerprint()
@@ -1887,8 +2419,8 @@ local HELP = {
     "【原理】",
     "  · 每隔「检测间隔」读一次输出仓液位，把高过阈值的部分转到接口。",
     "  · 阈值 = 输出仓容量 × 目标% - 预留量。",
-    "  · 预留量默认「自动」：机器每出一批货液位会跳一次，跳多少就是这批产量，",
-    "    程序取最近几次的最大值当预留，比写死「配方产出 × 1001」更贴合实际倍率。",
+    "  · 预留量默认「自动」：优先用绑定主机上报的「产量」（它随倍率变，就是这批产量），",
+    "    没绑主机的用实测跳变，都没测到再用「配方产出 × 1001」兜底。",
     "  · 配方产出和检测间隔都能按台单独设（设置页下面两项，作用于总览选中的那台），",
     "    没填就跟随默认值；每台到点才转，互不干扰。",
     "  · 目标 50% 时产出倍率最高（1001 倍），可用区间约 48.42%~51.58%。",
@@ -1900,10 +2432,19 @@ local HELP = {
     "  · 配方产出量一般不在传感器文本里（那套文本是 GT 的 info 面板内容），",
     "    所以预留量靠实测跳变，而不是读主机。",
     "  · 主机接上适配器就会自动变成「被接管」：暂停或无红石信号时，程序会把机器",
-    "    面板上的「允许工作」关掉，退出时再打开。不想被它管的机器在这页按回车放行。",
+    "    面板上的「允许工作」关掉，退出时也关掉。不想被它管的机器在这页按回车放行。",
     "  · 网络里如果还有别的 GT 机器，记得在机器页把它们放行，否则会被一起开关。",
     "  · 锁定：按 K 锁住这台的绑定，之后 ←/→ 不会动它（防止手滑改掉）。",
     "  · 循环绑定会跳过「已绑给别台」的转运器，所以锁住的那台不会被别的机器抢走。",
+    "",
+    "【满仓停机】",
+    "  · 转运器向接口转东西，连续 3 次「想转却一点没转走」就判定目标收不下",
+    "    （AE 存满 / 接口堵），把这台绑定的培养缸停掉。",
+    "  · 之后能转走的第一次会自动恢复；总览里占比带 ! 就是处于这个状态。",
+    "  · 网络存量上限：设置页给每台填一个值（0 = 关闭），网络里这种流体到了就停那台，",
+    "    降到 95% 以下自动恢复（防止在阈值附近反复开关）。",
+    "  · ME 接口有 OC 组件（me_interface / fluid_interface）时能读网络存量与电量：",
+    "    详情里显示「网络 … L」，停机原因也会区分「网络没电」和「满了 / 堵了」。",
     "",
     "【主机数据】",
     "  · 右下角显示「选中那台输出仓」绑定的培养缸的传感器原文（getSensorInformation）。",
@@ -1915,6 +2456,8 @@ local HELP = {
     "  · 1/2/3/4 直接跳页（总览/机器/设置/帮助），[ ] 前后翻，X 返回总览，Q 退出。",
     "  · Esc 和 Tab 在游戏里被终端占用，所以没有绑任何功能。",
     "  · 点行选中、点按钮执行；↑↓ 选行、空格 暂停。",
+    "  · F 按流体分组筛选（全部 → 各组 → 全部），筛完后 ↑↓ 只在组内走。",
+    "  · G 把选中那台的三项单台参数（产出 / 间隔 / 网络上限）套用到同一个流体的所有台。",
     "  · 按 R 重新扫描（新接入转运器后必须重扫）。",
     "  · 设置页改完自动存到 /home/BacterialVat.cfg。",
     "",
@@ -1935,6 +2478,8 @@ local HELP = {
     "  threshold out. threshold = cap * target% - reserve.",
     "  reserve is learned: each craft makes the level jump, and the jump",
     "  size is that batch's output. max of the last few jumps is used.",
+    "  when a vat is bound it reports its production directly, which tracks the",
+    "  multiplier, so that value is preferred; jumps and recipe x 1001 are fallbacks.",
     "  recipe output and period can be set per vat (settings page, bottom two",
     "  rows); 0 means follow the default. each vat runs on its own timer.",
     "  peak output near 50% fill (1001x), usable 48.42%..51.58%.",
@@ -1948,6 +2493,17 @@ local HELP = {
     "  press K to lock a machine's link: left/right will skip it.",
     "  cycling also skips transposers already linked to other machines.",
     "",
+    "Full target (AE full)",
+    "  if 3 transfers in a row move nothing while the hatch is above threshold,",
+    "  the destination is not accepting (AE full / interface blocked) and that",
+    "  vat's machine is stopped. It resumes on the first successful transfer.",
+    "  the fill percent gets a ! suffix meanwhile. Unbound hatches can only be",
+    "  reported in the log, not stopped.",
+    "  Network limit: set a per-vat value in settings (0 = off). When the",
+    "  network holds that much of the fluid, the vat stops; it resumes below 95%.",
+    "  With an ME interface component you also get network fluid/power readouts.",
+    "  Unbound hatches can only be reported in the log, not stopped.",
+    "",
     "Machine data",
     "  the bottom-right panel shows the sensor text of the vat controller",
     "  bound to the selected output hatch.",
@@ -1958,6 +2514,10 @@ local HELP = {
     "Keys",
     "  1/2/3/4 jump pages, [ ] cycle, X back to overview, Q quit.",
     "  Esc and Tab are swallowed by the in-game terminal, so they do nothing.",
+    "  F filters by fluid group (all -> each group -> all); up/down then walk",
+    "  inside that group only.",
+    "  G copies the selected vat's per-vat params (recipe / period / net limit)",
+    "  to every vat holding the same fluid.",
     "  settings are stored in /home/BacterialVat.cfg.",
   },
 }
@@ -2292,7 +2852,7 @@ local function exportSensors()
         tostring(isManaged(proxy)),
         tostring(address and S.locked[address] or false),
         coordsText(address and S.machineCoords[address])))
-    local info = sensorLines(proxy)
+    local info = sensorLines(proxy, true)   -- 导出保留原始 key，方便排查
     if #info == 0 then
       put("    <no getSensorInformation>")
     else
@@ -2303,12 +2863,13 @@ local function exportSensors()
   put("")
   put(string.format("transposers = %d", #S.transposers))
   for index, tp in ipairs(S.transposers) do
-    put(string.format("[%d] %s in=%s out=%s cap=%d amount=%d thr=%d jump=%d coords=%s bound=%s recipe=%s period=%s",
+    put(string.format("[%d] %s in=%s out=%s cap=%d amount=%d thr=%d jump=%d coords=%s bound=%s recipe=%s period=%s fluid=%s",
         index, tp.addr, tostring(tp.in_side), tostring(tp.out_side),
         tp.cap, tp.amount, tp.threshold, tp.jump or 0,
         tpCoordsText(tp), S.bind[tp.addr] or "-",
         tp.recipe_out and tostring(tp.recipe_out) or "-",
-        tp.interval and tostring(tp.interval) or "-"))
+        tp.interval and tostring(tp.interval) or "-",
+        tostring(tp.fluidName or tp.label or "-")))
   end
 
   local path = "/home/BacterialVat-sensors.txt"
@@ -2472,11 +3033,9 @@ local function onKey(code, ch)
 
   -- 总览页
   if code == KEY.up then
-    S.sel = clamp(S.sel - 1, 1, math.max(1, #S.transposers))
-    S.dirty = true
+    moveSelection(-1)
   elseif code == KEY.down then
-    S.sel = clamp(S.sel + 1, 1, math.max(1, #S.transposers))
-    S.dirty = true
+    moveSelection(1)
   elseif code == KEY.pgup then
     S.top = math.max(1, S.top - 5)
     S.dirty = true
@@ -2487,6 +3046,10 @@ local function onKey(code, ch)
     if isActive() and S.transposers[S.sel] then
       moveFluid(S.transposers[S.sel])
     end
+  elseif ch == "f" or ch == "F" then
+    cycleGroupFilter()
+  elseif ch == "g" or ch == "G" then
+    applyGroupParams()
   elseif ch == " " then
     action("toggle")
   elseif ch == "a" or ch == "A" then
@@ -2539,6 +3102,8 @@ local function main()
 
   local nextUi = 0
   local nextMachine = 0
+  local nextScan = 0
+  local nextNet = 0
 
   render()
 
@@ -2582,6 +3147,7 @@ local function main()
         end
       end
       if moved > 0 then recordMove(moved) end
+      updateStalls()
     end
 
     if now >= nextUi then
@@ -2591,11 +3157,34 @@ local function main()
         refreshMachines()
         nextMachine = now + 5
       end
+      -- 每秒轮询一台「已绑定主机」的传感器：产量随倍率变，预留要用它
+      if now >= nextScan then
+        local bound = {}
+        for _, tp in ipairs(S.transposers) do
+          local addr = S.bind[tp.addr]
+          if addr then bound[#bound + 1] = addr end
+        end
+        if #bound > 0 then
+          S.scanIndex = ((S.scanIndex or 0) % #bound) + 1
+          refreshMachineCache(bound[S.scanIndex], now)
+          recompute()
+        end
+        nextScan = now + 1
+      end
+      -- 每 2 秒读一次 ME 网络（存量 + 电量），并检查各台的网络存量上限
+      if now >= nextNet then
+        refreshNetwork(now)
+        updateNetLimits()
+        nextNet = now + 2
+      end
       -- 总览页：把选中那台绑定主机的传感器刷新一下（2 秒）
       if S.page == "overview" and now >= nextMachine then
         local tp = S.transposers[S.sel]
         local addr = tp and S.bind[tp.addr]
-        if addr then refreshMachineCache(addr, now) end
+        if addr then
+          refreshMachineCache(addr, now)
+          recompute()
+        end
         nextMachine = now + 2
       end
       nextUi = now + 1
