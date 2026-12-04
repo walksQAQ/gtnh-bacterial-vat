@@ -88,7 +88,27 @@ local Painter = {}
 Painter.__index = Painter
 
 function Painter.new(gpu_, theme)
-  return setmetatable({ gpu = gpu_, theme = theme, fg = nil, bg = nil }, Painter)
+  return setmetatable({
+    gpu = gpu_, theme = theme, fg = nil, bg = nil,
+    drawn = {},    -- 每个位置上次画的内容，一样就不重发
+    epoch = {},    -- 每行被 fill 过几次，用来让文字缓存失效
+    panels = {},   -- 面板边框/标题签名，没变就不重填
+    w = 0, h = 0,
+  }, Painter)
+end
+
+--- 丢掉所有绘制缓存（屏幕被清过、尺寸变了、整屏重画时必须调用）
+function Painter:reset()
+  self.drawn, self.epoch, self.panels = {}, {}, {}
+  self.seq = (self.seq or 0) + 1
+end
+
+--- 屏幕尺寸变了就丢掉所有缓存
+function Painter:sync()
+  if self.w ~= W or self.h ~= H then
+    self.w, self.h = W, H
+    self:reset()
+  end
 end
 
 function Painter:color(role, fallback)
@@ -125,6 +145,8 @@ function Painter:fill(box, role)
   if x2 < x1 or y2 < y1 then return end
   self:setBackground(role or "canvas")
   self.gpu.fill(x1, y1, x2 - x1 + 1, y2 - y1 + 1, " ")
+  -- 这一块被清过，行内的文字缓存作废
+  for yy = y1, y2 do self.epoch[yy] = (self.epoch[yy] or 0) + 1 end
 end
 
 function Painter:clear(box)
@@ -157,6 +179,23 @@ function Painter:text(x, y, text, foreground, background, width)
   if text == "" then return end
   if x + self:measure(text) - 1 > W then text = self:truncate(text, W - x + 1) end
   if text == "" then return end
+
+  local fg = self:color(foreground or "text")
+  local bg = self:color(background or "canvas")
+  local epoch = self.epoch[y] or 0
+  local key = y * 8192 + x
+  local prev = self.drawn[key]
+
+  if prev and prev[4] == epoch then
+    -- 同一个位置、同样的字和颜色，屏幕上还是它，就不必再发一次
+    if prev[1] == text and prev[2] == fg and prev[3] == bg then return end
+    -- 新字比旧字短：补空格把尾巴擦掉，不然会留残字
+    local oldLen = self:measure(prev[1])
+    local newLen = self:measure(text)
+    if oldLen > newLen then text = text .. string.rep(" ", oldLen - newLen) end
+  end
+  self.drawn[key] = { text, fg, bg, epoch }
+
   self:setForeground(foreground or "text")
   self:setBackground(background or "canvas")
   self.gpu.set(x, y, text)
@@ -171,8 +210,18 @@ function Painter:textRight(x, y, width, text, foreground, background)
 end
 
 --- 面板：┌─ 标题 ─┐ 边框，参考净化水厂总控的面板画法
-function Painter:panel(box, title)
+--- extra：内容规模变化时传个值，边框会被重填（避免旧内容残留）
+function Painter:panel(box, title, extra)
   if box.w < 2 or box.h < 2 then return end
+
+  -- 只有整屏重画（reset）或内容规模变了才重铺边框，其余时候保留原样
+  local sig = table.concat({
+    box.x, box.y, box.w, box.h, tostring(title), tostring(extra or ""),
+    tostring(self.seq or 0),
+  }, "|")
+  local key = box.y * 8192 + box.x
+  self.panels[key] = sig
+
   self:fill(box, "surface")
   self:setForeground("border")
   self:setBackground("surface")
@@ -195,6 +244,29 @@ function Painter:bar(box, ratio, fillRole, trackRole)
   if filled > 0 then
     self:fill({ x = box.x, y = box.y, w = filled, h = box.h }, fillRole or "barOk")
   end
+  return filled
+end
+
+--- 增量进度条：只补画变化的那一段，条没变就什么都不发
+--- prevFilled 为 nil 表示这段是新画的，整条重来
+function Painter:barDelta(box, ratio, fillRole, trackRole, prevFilled)
+  ratio = math.max(0, math.min(1, tonumber(ratio) or 0))
+  local filled = math.floor(box.w * ratio)
+  local track = trackRole or "barTrack"
+  local ink = fillRole or "barOk"
+
+  if prevFilled == nil then
+    self:fill(box, track)
+    if filled > 0 then
+      self:fill({ x = box.x, y = box.y, w = filled, h = box.h }, ink)
+    end
+  elseif filled > prevFilled then
+    self:fill({ x = box.x + prevFilled, y = box.y, w = filled - prevFilled, h = box.h }, ink)
+  elseif filled < prevFilled then
+    self:fill({ x = box.x + filled, y = box.y, w = prevFilled - filled, h = box.h }, track)
+  end
+
+  return filled
 end
 
 function Painter:button(box, text, active, disabled, fgRole, bgRole)
@@ -212,13 +284,14 @@ local painter = Painter.new(gpu, THEME)
 --=============================================================================
 local CFG_PATH = "/home/BacterialVat.cfg"
 local RESERVE_PER = 1001            -- 半满时配方产出倍率上限
-local VERSION = "v2.8-gui"
+local VERSION = "v2.9-gui"
 
 local S = {
   -- 业务参数
   target_pct   = 50.0,
   recipe_out   = 4,
   interval     = 15,
+  ui_period    = 1,        -- 界面刷新间隔（秒），调大能减轻屏幕刷新负担
   reserve_mode = "auto",       -- auto：按实测跳变；manual：配方产出 × 1001
   running      = true,
   rs_ok        = true,
@@ -236,6 +309,7 @@ local S = {
   machineLines = {},
   machineStarts = {},
   machineRev   = 0,        -- 每次 refreshMachines 自增，用来触发重绘
+  epoch        = 0,        -- 整屏重画时自增，行级缓存靠它作废
 
   -- ME 网络（通过 ME 接口的 OC 组件读）
   netAddr     = nil,
@@ -356,6 +430,7 @@ local DICT = {
     set_recipe_tp   = "本台配方产出",
     set_interval_tp = "本台检测间隔",
     set_net_limit   = "网络存量上限",
+    set_refresh     = "界面刷新间隔 (s)",
     tp_off       = "关闭",
     tp_follow    = "跟随默认",
     set_note_tp  = "「本台」两项只作用于总览里选中的那台；填 0 = 跟随默认",
@@ -492,6 +567,7 @@ local DICT = {
     set_recipe_tp   = "This vat: recipe out",
     set_interval_tp = "This vat: period",
     set_net_limit   = "Network fluid limit",
+    set_refresh     = "UI refresh (s)",
     tp_off       = "off",
     tp_follow    = "follow default",
     set_note_tp  = "the two 'this vat' rows apply to the selected hatch; 0 = follow default",
@@ -616,6 +692,7 @@ local function saveConfig()
       target_pct = S.target_pct,
       recipe_out = S.recipe_out,
       interval = S.interval,
+      ui_period = S.ui_period,
       reserve_mode = S.reserve_mode,
       tparams = S.tparams,
       bind = S.bind,
@@ -638,6 +715,7 @@ local function loadConfig()
     if type(cfg.target_pct) == "number" then S.target_pct = clamp(cfg.target_pct, 30, 70) end
     if type(cfg.recipe_out) == "number" then S.recipe_out = clamp(cfg.recipe_out, 1, 99999) end
     if type(cfg.interval) == "number" then S.interval = math.floor(clamp(cfg.interval, 1, 600)) end
+    if type(cfg.ui_period) == "number" then S.ui_period = math.floor(clamp(cfg.ui_period, 1, 5)) end
     if cfg.reserve_mode == "auto" or cfg.reserve_mode == "manual" then
       S.reserve_mode = cfg.reserve_mode
     end
@@ -1534,6 +1612,9 @@ function invalidate(key)
   else
     renderer.forceAll = true
   end
+  -- 整块重画时，行级缓存也要作废
+  S.epoch = (S.epoch or 0) + 1
+  if painter then painter:reset() end
 end
 
 local function hitTest(x, y)
@@ -1832,6 +1913,25 @@ local function cycleGroupFilter()
   say(nextKey and tf("log_group", nextKey, #view) or t("log_group_all"))
 end
 
+--- 一行要画成什么样（内容指纹）：只有显示文本变了才重画这一行
+local function rowKey(tp, selected, cols, y)
+  local pct = (tp.cap > 0) and (tp.amount / tp.cap * 100) or 0
+  return table.concat({
+    tostring(S.epoch), tostring(y), tostring(selected),
+    tostring(cols.fluid), tostring(cols.thr),
+    tp.addr, compact(tp.amount), compact(tp.cap),
+    string.format("%.1f", pct),
+    (tp.last > 0) and compact(tp.last) or "-",
+    tostring(tp.stalled or false), tostring(tp.netFull or false),
+    tp.label or "",
+  }, "\x1f")
+end
+
+--- 行级缓存：内容没变的行整行跳过，省掉刷新时的绝大部分 gpu 调用
+local ROW_CACHE = {}
+--- 条形缓存：记住每行上次画到第几格，只补画变化的那段
+local BAR_CACHE = {}
+
 local function vatsComponent(p)
   local box = LAYOUT.vats
   if not box or box.w < 20 or box.h < 4 then return nil end
@@ -1843,16 +1943,11 @@ local function vatsComponent(p)
   S.top = clamp(S.top, 1, math.max(1, #view - rowCount + 1))
 
   local function fingerprint()
-    local parts = {
-      S.lang, box.w, box.h, S.top, S.sel, tostring(S.groupFilter),
-      string.format("%.2f", S.target_pct), tostring(S.recipe_out),
-    }
-    for _, tp in ipairs(S.transposers) do
-      parts[#parts + 1] = table.concat({
-        tp.addr, tostring(tp.amount), tostring(tp.cap),
-        tostring(tp.threshold), tostring(tp.last), tostring(tp.in_side),
-        tostring(tp.stalled), tostring(tp.out_side), tp.label,
-      }, ":")
+    local parts = { S.lang, box.w, box.h, S.top, S.sel, tostring(S.groupFilter) }
+    for pos = 1, math.min(#view, rowCount) do
+      local index = view[S.top + pos - 1]
+      if not index then break end
+      parts[#parts + 1] = rowKey(S.transposers[index], index == S.sel, cols, pos)
     end
     return table.concat(parts, "\x1f")
   end
@@ -1865,7 +1960,7 @@ local function vatsComponent(p)
     else
       title = string.format("%s  (%d)", t("p_vats"), #S.transposers)
     end
-    p:panel(box, title)
+    p:panel(box, title, #view .. ":" .. S.top)
 
     local y = box.y + 1
     p:text(innerX, y, t("hdr_no"), "muted", "surface", cols.no)
@@ -1920,7 +2015,14 @@ local function vatsComponent(p)
       end
 
       local ratio = (tp.cap > 0) and (tp.amount / tp.cap) or 0
-      p:bar(rect(xBar, y, cols.bar, 1), ratio, fillRole(tp), "barTrack")
+      local rowEpoch = painter.epoch[y] or 0
+      local bar = BAR_CACHE[index]
+      if not bar or bar.epoch ~= rowEpoch or bar.y ~= y or bar.width ~= cols.bar then
+        bar = { epoch = rowEpoch, y = y, width = cols.bar }
+        BAR_CACHE[index] = bar
+      end
+      bar.filled = p:barDelta(rect(xBar, y, cols.bar, 1), ratio,
+          fillRole(tp), "barTrack", bar.filled)
 
       -- 阈值刻度：目标% 在条上的位置
       local mark = math.floor(S.target_pct / 100 * cols.bar + 0.5)
@@ -2229,6 +2331,7 @@ local FIELDS = {
   { key = "recipe_out",   label = "set_recipe_tp",   step = 1, min = 0, max = 99999, scope = "tp" },
   { key = "interval",     label = "set_interval_tp", step = 1, min = 0, max = 600,   scope = "tp" },
   { key = "net_limit",    label = "set_net_limit",   step = 1000, min = 0, max = 999999999, scope = "tp" },
+  { key = "ui_period",    label = "set_refresh",  step = 1, min = 1, max = 5 },
   { key = "lang",         label = "set_lang" },
 }
 
@@ -2263,6 +2366,7 @@ local function fieldValue(field)
   if field.key == "target_pct" then return string.format("%.2f %%", S.target_pct) end
   if field.key == "recipe_out" then return fmt(S.recipe_out) .. " L" end
   if field.key == "interval" then return fmt(S.interval) .. " s" end
+  if field.key == "ui_period" then return fmt(S.ui_period or 1) .. " s" end
   if field.key == "lang" then return (S.lang == "zh") and "中文 Chinese" or "English" end
   if field.key == "reserve_mode" then
     return (S.reserve_mode == "auto") and t("reserve_auto") or t("reserve_manual")
@@ -2584,11 +2688,13 @@ local function buildComponents()
 end
 
 local function render()
+  painter:sync()
   local components = buildComponents()
   local ctx = { hitBoxes = {} }
 
   if renderer.forceAll then
     painter:clear(rect(1, 1, W, H))
+    painter:reset()
     renderer.fingerprints = {}
     renderer.boxesByKey = {}
   end
@@ -2598,7 +2704,8 @@ local function render()
     local fingerprint = item.fingerprint()
     if renderer.forceAll or renderer.fingerprints[key] ~= fingerprint then
       ctx.hitBoxes = {}
-      painter:fill(item.rect, "canvas")
+      -- 组件自己会用 panel() 把背景铺一遍，这里不再整块清屏：
+      -- 少一次大面积 fill，而且文字/边框缓存还有机会命中
       item.draw(ctx)
       renderer.boxesByKey[key] = ctx.hitBoxes
       renderer.fingerprints[key] = fingerprint
@@ -2663,6 +2770,7 @@ local function commitEdit()
     else
       S[field.key] = value
       if field.key == "interval" then S.interval = math.floor(value) end
+      if field.key == "ui_period" then S.ui_period = math.floor(clamp(value, 1, 5)) end
       if field.key == "target_pct" then
         S.target_pct = math.floor(value * 100 + 0.5) / 100
       end
@@ -2680,6 +2788,7 @@ local function resetDefaults()
   S.target_pct = 50.0
   S.recipe_out = 4
   S.interval = 15
+  S.ui_period = 1
   S.lang = "zh"
   S.reserve_mode = "auto"
 
@@ -2688,6 +2797,7 @@ local function resetDefaults()
   if tp then
     setTpParam(tp, "recipe_out", 0)
     setTpParam(tp, "interval", 0)
+    setTpParam(tp, "net_limit", 0)
   end
 
   recompute()
@@ -2723,6 +2833,7 @@ local function adjustField(delta)
     local value = clamp(S[field.key] + delta * field.step, field.min, field.max)
     S[field.key] = value
     if field.key == "interval" then S.interval = math.floor(value) end
+    if field.key == "ui_period" then S.ui_period = math.floor(clamp(value, 1, 5)) end
     if field.key == "target_pct" then
       S.target_pct = math.floor(value * 100 + 0.5) / 100
     end
@@ -3187,7 +3298,7 @@ local function main()
         end
         nextMachine = now + 2
       end
-      nextUi = now + 1
+      nextUi = now + (S.ui_period or 1)
       S.dirty = true
     end
 
