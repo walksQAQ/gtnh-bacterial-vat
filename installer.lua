@@ -9,6 +9,7 @@
 --      --mirror    优先走镜像（raw.githubusercontent 连不上时）
 --      --run       装完直接启动
 --      --dry       只下载和校验，不写入
+--      --force     远端比本地旧也照样覆盖
 --      /某个目录   安装到指定目录（默认 /home）
 --
 --  说明：
@@ -29,7 +30,7 @@ local FILE   = "BacterialVat.lua"
 local MIRROR = "https://github.xutongxin.me/"   -- 国内镜像前缀，直连失败时自动用
 
 local ARGS = { ... }
-local PREFER_MIRROR, AUTO_RUN, DRY = false, false, false
+local PREFER_MIRROR, AUTO_RUN, DRY, FORCE = false, false, false, false
 local ARG_DIR = nil
 for _, arg in ipairs(ARGS) do
   if arg == "--mirror" or arg == "-m" then
@@ -38,6 +39,8 @@ for _, arg in ipairs(ARGS) do
     AUTO_RUN = true
   elseif arg == "--dry" then
     DRY = true
+  elseif arg == "--force" or arg == "-f" then
+    FORCE = true
   elseif arg:sub(1, 1) ~= "-" then
     ARG_DIR = arg
   end
@@ -119,6 +122,24 @@ local function writeFile(path, body)
   return true
 end
 
+--- 从一段源码里抠出版本号，再换成可比较的数字（v2.10-gui → 2010）
+local function versionScore(text)
+  if not text then return nil end
+  local major, minor = tostring(text):match("v(%d+)%.(%d+)")
+  if not major then return nil end
+  return tonumber(major) * 1000 + tonumber(minor)
+end
+
+--- 读已装文件的版本号
+local function installedVersion(path)
+  local file = io.open(path, "r")
+  if not file then return nil end
+  local text = file:read("*a")
+  file:close()
+  if not text then return nil end
+  return text:match('VERSION%s*=%s*"([^"]+)"')
+end
+
 local function askRepo()
   io.write("请输入你的仓库（形如 用户名/仓库名）：")
   local line = tostring(io.read() or ""):gsub("%s+$", "")
@@ -192,14 +213,36 @@ local function main()
 
   say("ok", string.format("下载完成：%s（%.1f KB）", info.version, info.size / 1024))
 
+  local dir = pickTargetDir()
+  local target = dir:gsub("/$", "") .. "/" .. FILE
+  local oldVersion = filesystem.exists(target) and installedVersion(target) or nil
+  local oldScore, newScore = versionScore(oldVersion), versionScore(info.version)
+
+  if oldVersion then
+    say("--", string.format("已装版本 %s → 远端 %s", oldVersion, info.version))
+  end
+
+  -- 远端比本地旧：多半是本地改完还没 push，别默默把新版盖回旧版
+  if oldVersion and oldScore and newScore and newScore < oldScore and not FORCE then
+    say("!!", string.format("远端 %s 比已装的 %s 旧（改动还没推上去？）", info.version, oldVersion))
+    if DRY then
+      say("ok", "--dry：不写入。确认要降级就加 --force")
+      return false
+    end
+    io.write("   仍要覆盖成旧版吗？[y/N] ")
+    local answer = tostring(io.read() or ""):lower()
+    if answer ~= "y" and answer ~= "yes" then
+      say("ok", "已取消，文件没动")
+      return false
+    end
+  end
+
   if DRY then
     say("ok", "--dry：只校验，没写文件")
     return true
   end
 
-  local dir = pickTargetDir()
   pcall(filesystem.makeDirectory, dir)
-  local target = dir:gsub("/$", "") .. "/" .. FILE
 
   if filesystem.exists(target) then
     filesystem.copy(target, target .. ".bak")
