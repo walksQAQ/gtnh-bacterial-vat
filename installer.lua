@@ -13,7 +13,8 @@
 --      /某个目录   安装到指定目录（默认 /home）
 --
 --  说明：
---      · 重复运行就是升级，旧版本会备份成 BacterialVat.lua.bak
+--      · 重复运行就是升级，旧文件会备份成 *.bak（入口和 bv/ 下每个分段）
+--      · 装的是 12 个文件：入口 BacterialVat.lua + bv/ 下 11 个分段
 --      · 没改过下面的 USER/REPO 也能用，运行时会让你输入「用户名/仓库名」
 --=============================================================================
 
@@ -107,6 +108,15 @@ local function validate(body)
   return { version = version, size = #body }
 end
 
+--- 分段文件只要语法能编译就算通过（它们是片段，不要求能独立运行）
+local function validatePart(text, rel)
+  if not text or text == "" then return nil, "内容为空" end
+  local loadFn = loadstring or load
+  local chunk, err = loadFn(text, "=" .. tostring(rel))
+  if not chunk then return nil, "Lua 语法检查失败：" .. tostring(err) end
+  return true
+end
+
 ------------------------------------------------------------------------- 安装
 local function pickTargetDir()
   if ARG_DIR then return ARG_DIR end
@@ -165,66 +175,92 @@ local function main()
 
   if not hasInternet() then
     say("!!", "没有检测到因特网卡（Internet Card），没法联网安装。")
-    print("   手动安装：把仓库里的 " .. FILE .. " 拷到 /home/ 下，直接运行即可。")
+    print("   手动安装：把仓库里的 " .. FILE .. " 和整个 bv/ 目录一起拷到 /home/ 下（保持相对路径），再运行 BacterialVat。")
     return false
   end
 
   local base = string.format("https://raw.githubusercontent.com/%s/%s/%s/",
       USER, REPO, BRANCH)
-  local urls = {}
-  if PREFER_MIRROR then
-    urls[#urls + 1] = { label = "镜像", url = MIRROR .. base .. FILE }
-    urls[#urls + 1] = { label = "直连", url = base .. FILE }
-  else
-    urls[#urls + 1] = { label = "直连", url = base .. FILE }
-    urls[#urls + 1] = { label = "镜像", url = MIRROR .. base .. FILE }
-  end
+  -- 分段清单：顺序必须和 BacterialVat.lua 里的 PARTS 一致
+  local PARTS = {
+    "bv/00_base.lua", "bv/05_state.lua", "bv/10_device.lua",
+    "bv/20_control.lua", "bv/30_ui.lua", "bv/31_panels.lua",
+    "bv/32_settings.lua", "bv/33_help.lua", "bv/34_render.lua",
+    "bv/40_app.lua", "bv/45_start.lua",
+  }
 
-  local body, info, lastError
-  for _, item in ipairs(urls) do
-    say("..", "下载（" .. item.label .. "）：" .. item.url)
-    local text, err = httpGet(item.url)
-    if not text then
-      local wgetText, wgetErr = wgetGet(item.url, cwd .. "/.bv_download.tmp")
-      if wgetText then
-        text = wgetText
-      else
-        err = tostring(err) .. " / " .. tostring(wgetErr)
-      end
-    end
-    if text then
-      local checked, why = validate(text)
-      if checked then
-        body, info = text, checked
-        break
-      end
-      lastError = why
+  local function fetchFile(rel)
+    local urls = {}
+    if PREFER_MIRROR then
+      urls[#urls + 1] = { label = "镜像", url = MIRROR .. base .. rel }
+      urls[#urls + 1] = { label = "直连", url = base .. rel }
     else
+      urls[#urls + 1] = { label = "直连", url = base .. rel }
+      urls[#urls + 1] = { label = "镜像", url = MIRROR .. base .. rel }
+    end
+
+    local lastError
+    for _, item in ipairs(urls) do
+      local text, err = httpGet(item.url)
+      if not text then
+        local wgetText, wgetErr = wgetGet(item.url, cwd .. "/.bv_download.tmp")
+        if wgetText then
+          text = wgetText
+        else
+          err = tostring(err) .. " / " .. tostring(wgetErr)
+        end
+      end
+      if text and text ~= "" then return text end
       lastError = err
     end
-    say("!!", "这个通道不行：" .. tostring(lastError))
+    return nil, lastError
   end
 
-  if not body then
-    say("!!", "下载失败：" .. tostring(lastError or "未知原因"))
-    print("   检查：因特网卡是否插好、仓库是否 public、分支是不是 " .. BRANCH .. "、文件名是否为 " .. FILE .. "。")
-    return false
+  -- 逐个下载并校验（先都拿到内存里，全都 OK 了才动磁盘）
+  local blobs, order, version, total = {}, {}, nil, 0
+  local allRel = { FILE }
+  for _, rel in ipairs(PARTS) do allRel[#allRel + 1] = rel end
+
+  for index, rel in ipairs(allRel) do
+    say("..", string.format("[%d/%d] 下载 %s", index, #allRel, rel))
+    local text, err = fetchFile(rel)
+    if not text then
+      say("!!", string.format("%s 下载失败：%s", rel, tostring(err or "未知原因")))
+      print("   检查：因特网卡、仓库是否 public、分支 " .. BRANCH .. "、文件是否齐全。")
+      return false
+    end
+    local okCompile, why = validatePart(text, rel)
+    if not okCompile then
+      say("!!", rel .. "：" .. tostring(why))
+      return false
+    end
+    blobs[rel] = text
+    order[#order + 1] = rel
+    total = total + #text
+    if rel == "bv/05_state.lua" then
+      version = text:match('VERSION%s*=%s*"([^"]+)"')
+    end
   end
 
-  say("ok", string.format("下载完成：%s（%.1f KB）", info.version, info.size / 1024))
+  version = version or "未知版本"
+  say("ok", string.format("下载完成：%s（%d 个文件，%.1f KB）",
+      version, #order, total / 1024))
 
-  local dir = pickTargetDir()
-  local target = dir:gsub("/$", "") .. "/" .. FILE
-  local oldVersion = filesystem.exists(target) and installedVersion(target) or nil
-  local oldScore, newScore = versionScore(oldVersion), versionScore(info.version)
+  local dir = pickTargetDir():gsub("/$", "")
+  local target = dir .. "/" .. FILE
+  -- 版本号在 bv/05_state.lua 里；老版本是单文件，读入口文件
+  local installedPath = dir .. "/bv/05_state.lua"
+  if not filesystem.exists(installedPath) then installedPath = target end
+  local oldVersion = filesystem.exists(installedPath) and installedVersion(installedPath) or nil
+  local oldScore, newScore = versionScore(oldVersion), versionScore(version)
 
   if oldVersion then
-    say("--", string.format("已装版本 %s → 远端 %s", oldVersion, info.version))
+    say("--", string.format("已装版本 %s → 远端 %s", oldVersion, version))
   end
 
   -- 远端比本地旧：多半是本地改完还没 push，别默默把新版盖回旧版
   if oldVersion and oldScore and newScore and newScore < oldScore and not FORCE then
-    say("!!", string.format("远端 %s 比已装的 %s 旧（改动还没推上去？）", info.version, oldVersion))
+    say("!!", string.format("远端 %s 比已装的 %s 旧（改动还没推上去？）", version, oldVersion))
     if DRY then
       say("ok", "--dry：不写入。确认要降级就加 --force")
       return false
@@ -243,32 +279,42 @@ local function main()
   end
 
   pcall(filesystem.makeDirectory, dir)
+  pcall(filesystem.makeDirectory, dir .. "/bv")
 
-  if filesystem.exists(target) then
-    filesystem.copy(target, target .. ".bak")
-    say("ok", "旧版本已备份为 " .. target .. ".bak")
+  -- 逐个写：入口 + 分段
+  local written = 0
+  for _, rel in ipairs(order) do
+    local path = dir .. "/" .. rel
+    local body = blobs[rel]
+
+    if filesystem.exists(path) then
+      pcall(filesystem.copy, path, path .. ".bak")
+    end
+
+    local okWrite, errWrite = writeFile(path, body)
+    if not okWrite then
+      say("!!", rel .. " " .. tostring(errWrite))
+      return false
+    end
+
+    -- 写完再读一遍，确认不是半截文件
+    local check = io.open(path, "r")
+    local size = 0
+    if check then
+      local text = check:read("*a")
+      size = text and #text or 0
+      check:close()
+    end
+    if size ~= #body then
+      say("!!", string.format("%s 写入校验失败（%d / %d 字节），请重试",
+          rel, size, #body))
+      return false
+    end
+    written = written + 1
   end
 
-  local ok, err = writeFile(target, body)
-  if not ok then
-    say("!!", tostring(err))
-    return false
-  end
-
-  -- 写完再读一遍，确认不是半截文件
-  local check = io.open(target, "r")
-  local size = 0
-  if check then
-    local text = check:read("*a")
-    size = text and #text or 0
-    check:close()
-  end
-  if size ~= info.size then
-    say("!!", string.format("写入校验失败（%d / %d 字节），请重试", size, info.size))
-    return false
-  end
-
-  say("ok", string.format("已安装 %s → %s", info.version, target))
+  say("ok", string.format("已安装 %s → %s（%d 个文件，入口 + bv/）",
+      version, dir, written))
   print("")
   print("   运行：BacterialVat")
   print("   升级：再跑一次本安装器即可")
