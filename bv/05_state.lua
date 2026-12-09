@@ -2,7 +2,7 @@
 --=============================================================================
 local CFG_PATH = "/home/BacterialVat.cfg"
 local RESERVE_PER = 1001            -- 半满时配方产出倍率上限
-local VERSION = "v2.12-gui"
+local VERSION = "v2.13-gui"
 
 local S = {
   -- 业务参数
@@ -21,6 +21,8 @@ local S = {
   groupOff     = {},           -- 按流体分组关掉的组（true = 停了）
   running      = true,
   rsPorts      = {},           -- 所有红石 I/O 端口 { {addr, proxy, on}, ... }
+  rsGroupSel   = 1,             -- 红石设置页当前选中的分组
+  rsGroupTop   = 1,
   groupPort    = {},           -- 分组 -> 红石端口地址（该组专用开关）
   applied      = nil,
 
@@ -69,8 +71,17 @@ local DICT = {
     tab_overview = "总览",
     tab_machines = "机器",
     tab_settings = "设置",
+    tab_redstone = "红石组",
     tab_help     = "帮助",
-    hint_tabs    = "1-4 切页 · F 分组 · T 开关组 · Y 端口 · G 组内套用 · X 返回 · Q 退出",
+    hint_tabs    = "1-5 切页 · X 返回 · Q 退出",
+    rs_page_title = "分组红石端口",
+    rs_page_global = "全局端口",
+    rs_page_none = "未连接",
+    rs_page_follow = "跟随全局",
+    rs_page_missing = "已分配端口未连接",
+    rs_page_no_groups = "没有可配置的分组",
+    rs_page_no_ports = "未检测到红石 I/O 端口",
+    rs_page_hint = "↑↓ 选择分组 · ←→ 切换端口（跟随全局 → R1…Rn → 跟随全局）",
 
     p_control    = "控制面板",
     p_vats       = "输出仓列表",
@@ -230,10 +241,6 @@ local DICT = {
     log_multi      = "%d 台转运器附近有多个 GT 仓，已取容量最大的一侧",
     log_redstone   = "红石端口已连接",
     log_redstones  = "接了 %d 个红石端口，可以按组分开关",
-    log_no_group   = "没选中分组，先按 F 选一组",
-    log_no_port    = "没有红石端口，按 Y 也没用",
-    log_group_port = "分组「%s」的红石端口 → %s（现在 %s）",
-    log_group_port_none = "分组「%s」改回跟随全局红石",
     rs_group       = "组端口",
     log_noredstone = "未连接红石端口，红石控制关闭",
   },
@@ -242,8 +249,17 @@ local DICT = {
     tab_overview = "Overview",
     tab_machines = "Machines",
     tab_settings = "Setup",
+    tab_redstone = "RS groups",
     tab_help     = "Help",
-    hint_tabs    = "1-4 pages - F group - T on/off - Y port - G apply - X back - Q quit",
+    hint_tabs    = "1-5 pages - X back - Q quit",
+    rs_page_title = "Group redstone ports",
+    rs_page_global = "Global port",
+    rs_page_none = "none",
+    rs_page_follow = "follow global",
+    rs_page_missing = "assigned port not connected",
+    rs_page_no_groups = "no groups to configure",
+    rs_page_no_ports = "no redstone I/O ports detected",
+    rs_page_hint = "up/down select group - left/right cycle port (global -> R1…Rn -> global)",
 
     p_control    = "Control",
     p_vats       = "Output hatches",
@@ -403,10 +419,6 @@ local DICT = {
     log_multi      = "%d transposer(s) see several GT hatches, took the largest",
     log_redstone   = "redstone port attached",
     log_redstones  = "%d redstone ports attached, each group can have its own",
-    log_no_group   = "no group selected, press F first",
-    log_no_port    = "no redstone port attached",
-    log_group_port = "group \"%s\" redstone port -> %s (now %s)",
-    log_group_port_none = "group \"%s\" follows the global redstone again",
     rs_group       = "group port",
     log_noredstone = "no redstone port, control off",
   },

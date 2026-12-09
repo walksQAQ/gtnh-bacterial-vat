@@ -229,7 +229,7 @@ local function settingsComponent(p)
     for index, field in ipairs(FIELDS) do
       local selected = (S.sfield == index)
       local bg = selected and "cellSelected" or "surface"
-      if selected then p:fill(rect(innerX - 1, y, innerW + 2, 1), bg) end
+      p:fill(rect(innerX - 1, y, innerW + 2, 1), bg)
       p:text(innerX, y, labelOf(field), selected and "accent" or "muted", bg, labelW - 1)
 
       local editing = S.edit and S.edit.field == index

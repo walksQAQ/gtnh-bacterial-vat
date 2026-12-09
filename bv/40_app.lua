@@ -176,7 +176,7 @@ local function goPage(page)
   S.dirty = true
 end
 
-local PAGE_ORDER = { "overview", "machines", "settings", "help" }
+local PAGE_ORDER = { "overview", "machines", "settings", "redstone", "help" }
 
 local function cyclePage(delta)
   local index = 1
@@ -190,7 +190,7 @@ local function cyclePage(delta)
   goPage(PAGE_ORDER[index])
 end
 
---- 数字键 1..4 直接跳页
+--- 数字键 1..5 直接跳页
 local function jumpPage(index)
   local name = PAGE_ORDER[index]
   if name then goPage(name) end
@@ -350,6 +350,8 @@ local function onTouch(x, y)
       end
     end
     invalidate(nil)
+  elseif act.type == "redstone_group_select" then
+    selectRedstoneGroup(act.index)
   elseif act.type == "action" then
     action(act.name)
   end
@@ -390,8 +392,8 @@ local function onKey(code, ch)
     return
   end
 
-  -- 全局键：1..4 跳页 · [ ] 前后翻 · X 回总览 · Q 退出
-  if ch == "1" or ch == "2" or ch == "3" or ch == "4" then
+  -- 全局键：1..5 跳页 · [ ] 前后翻 · X 回总览 · Q 退出
+  if ch == "1" or ch == "2" or ch == "3" or ch == "4" or ch == "5" then
     jumpPage(tonumber(ch))
     return
   end
@@ -478,6 +480,19 @@ local function onKey(code, ch)
     return
   end
 
+  if S.page == "redstone" then
+    if code == KEY.up then
+      moveRedstoneGroup(-1)
+    elseif code == KEY.down then
+      moveRedstoneGroup(1)
+    elseif code == KEY.left then
+      cycleGroupPort(-1)
+    elseif code == KEY.right then
+      cycleGroupPort(1)
+    end
+    return
+  end
+
   -- 总览页
   if code == KEY.up then
     moveSelection(-1)
@@ -497,8 +512,6 @@ local function onKey(code, ch)
     cycleGroupFilter()
   elseif ch == "t" or ch == "T" then
     toggleGroup(currentGroupKey())
-  elseif ch == "y" or ch == "Y" then
-    cycleGroupPort()
   elseif ch == "g" or ch == "G" then
     applyGroupParams()
   elseif ch == " " then

@@ -158,6 +158,7 @@ local function tabbarComponent(p)
       { key = "overview", label = t("tab_overview") },
       { key = "machines", label = t("tab_machines") },
       { key = "settings", label = t("tab_settings") },
+      { key = "redstone", label = t("tab_redstone") },
       { key = "help",     label = t("tab_help") },
     }
 
@@ -431,6 +432,27 @@ local function currentGroupKey()
   return tp and groupKeyOf(tp) or nil
 end
 
+local function redstoneRowCapacity()
+  local box = LAYOUT.page
+  if not box then return 1 end
+  return math.max(1, box.h - 6)
+end
+
+local function selectRedstoneGroup(index)
+  local groups = groupSummary()
+  S.rsGroupSel = clamp(index, 1, math.max(1, #groups))
+  local capacity = redstoneRowCapacity()
+  if S.rsGroupSel < S.rsGroupTop then S.rsGroupTop = S.rsGroupSel end
+  if S.rsGroupSel > S.rsGroupTop + capacity - 1 then
+    S.rsGroupTop = S.rsGroupSel - capacity + 1
+  end
+  S.dirty = true
+end
+
+local function moveRedstoneGroup(delta)
+  selectRedstoneGroup(S.rsGroupSel + delta)
+end
+
 --- 分组条上显示的端口标记：分组分配了红石端口就标 R<n>
 local function portTagFor(key)
   local addr = key and S.groupPort[key]
@@ -441,50 +463,130 @@ local function portTagFor(key)
   return ""
 end
 
---- 给当前分组换一个专属红石端口：无 → 端口1 → 端口2 … → 无
-local function cycleGroupPort()
-  local key = currentGroupKey()
-  if not key then
-    say(t("log_no_group"))
-    return
-  end
+--- 红石设置页中切换当前分组的专属端口；nil 表示跟随全局
+local function cycleGroupPort(delta)
+  local groups = groupSummary()
+  local entry = groups[S.rsGroupSel]
+  if not entry then return end
   local ports = S.rsPorts or {}
-  if #ports == 0 then
-    say(t("log_no_port"))
-    return
-  end
+  if #ports == 0 then return end
 
-  local current = S.groupPort[key]
-  local nextAddr
-  if not current then
-    nextAddr = ports[1].addr
-  else
-    for index, port in ipairs(ports) do
-      if port.addr == current then
-        nextAddr = ports[index + 1] and ports[index + 1].addr or nil
-        break
-      end
+  local current = 0
+  for index, port in ipairs(ports) do
+    if port.addr == S.groupPort[entry.key] then
+      current = index
+      break
     end
   end
 
-  S.groupPort[key] = nextAddr
+  local nextIndex = (current + delta) % (#ports + 1)
+  if nextIndex == 0 then
+    S.groupPort[entry.key] = nil
+  else
+    S.groupPort[entry.key] = ports[nextIndex].addr
+  end
   saveConfig()
   applyMachines(isActive())
   S.dirty = true
+end
 
-  if nextAddr then
-    local label, state = "?", "?"
+local function groupPortText(key)
+  local addr = key and S.groupPort[key] or nil
+  local ports = S.rsPorts or {}
+  if addr then
     for index, port in ipairs(ports) do
-      if port.addr == nextAddr then
-        label = "#" .. index
-        state = port.on and t("rs_on") or t("rs_off")
-        break
+      if port.addr == addr then
+        return string.format("R%d · %s", index,
+            port.on and t("rs_on") or t("rs_off"))
       end
     end
-    say(tf("log_group_port", key, label, state))
-  else
-    say(tf("log_group_port_none", key))
+    return t("rs_page_missing")
   end
+
+  local global = globalPort()
+  if not global then return t("rs_page_follow") .. " · " .. t("rs_page_none") end
+  for index, port in ipairs(ports) do
+    if port.addr == global.addr then
+      return string.format("%s · R%d · %s", t("rs_page_follow"), index,
+          port.on and t("rs_on") or t("rs_off"))
+    end
+  end
+  return t("rs_page_follow") .. " · " .. t("rs_page_none")
+end
+
+local function redstonePageComponent(p)
+  local box = LAYOUT.page
+  if not box or box.w < 20 or box.h < 8 then return nil end
+
+  local function fingerprint()
+    local groups = groupSummary()
+    local parts = { S.lang, box.w, box.h, tostring(S.rsGroupSel), tostring(S.rsGroupTop) }
+    local global = globalPort()
+    parts[#parts + 1] = global and (tostring(global.addr) .. tostring(global.on)) or "-"
+    for _, entry in ipairs(groups) do
+      parts[#parts + 1] = table.concat({
+        entry.key, tostring(entry.count), tostring(groupEnabled(entry.key)),
+        tostring(S.groupPort[entry.key]), groupPortText(entry.key),
+      }, "\x1e")
+    end
+    return table.concat(parts, "\x1f")
+  end
+
+  local function draw(ctx)
+    p:panel(box, t("rs_page_title"))
+    local innerX = box.x + 2
+    local innerW = box.w - 4
+    local global = globalPort()
+    local globalText = t("rs_page_none")
+    if global then
+      for index, port in ipairs(S.rsPorts or {}) do
+        if port.addr == global.addr then
+          globalText = string.format("R%d · %s", index,
+              port.on and t("rs_on") or t("rs_off"))
+          break
+        end
+      end
+    end
+    p:text(innerX, box.y + 1,
+        t("rs_page_global") .. ": " .. globalText, "accent", "surface", innerW)
+    if #(S.rsPorts or {}) == 0 then
+      p:text(innerX, box.y + 2, t("rs_page_no_ports"), "warning", "surface", innerW)
+    end
+
+    local groups = groupSummary()
+    local rowsY = box.y + 4
+    local capacity = redstoneRowCapacity()
+    S.rsGroupSel = clamp(S.rsGroupSel, 1, math.max(1, #groups))
+    S.rsGroupTop = clamp(S.rsGroupTop, 1, math.max(1, #groups - capacity + 1))
+    if S.rsGroupSel < S.rsGroupTop then
+      S.rsGroupTop = S.rsGroupSel
+    elseif S.rsGroupSel >= S.rsGroupTop + capacity then
+      S.rsGroupTop = S.rsGroupSel - capacity + 1
+    end
+    local last = math.min(#groups, S.rsGroupTop + capacity - 1)
+    if #groups == 0 then
+      p:text(innerX, rowsY, t("rs_page_no_groups"), "muted", "surface", innerW)
+    else
+      for index = S.rsGroupTop, last do
+        local entry = groups[index]
+        local y = rowsY + index - S.rsGroupTop
+        local selected = index == S.rsGroupSel
+        local bg = selected and "cellSelected" or "surface"
+        p:fill(rect(innerX - 1, y, innerW + 2, 1), bg)
+        local enabled = groupEnabled(entry.key) and "✓" or "✗"
+        local label = string.format("%s %s  %d  ·  %s",
+            enabled, entry.key, entry.count, groupPortText(entry.key))
+        p:text(innerX, y, label, selected and "accent" or "text", bg, innerW)
+        ctx.hitBoxes[#ctx.hitBoxes + 1] = {
+          action = { type = "redstone_group_select", index = index },
+          rect = rect(innerX - 1, y, innerW + 2, 1),
+        }
+      end
+    end
+    p:text(innerX, box.y + box.h - 2, t("rs_page_hint"), "muted", "surface", innerW)
+  end
+
+  return { key = "redstone", rect = box, fingerprint = fingerprint, draw = draw }
 end
 
 --- 一行要画成什么样（内容指纹）：只有显示文本变了才重画这一行

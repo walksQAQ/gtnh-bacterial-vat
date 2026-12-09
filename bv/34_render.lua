@@ -12,6 +12,9 @@ local function buildComponents()
   elseif S.page == "machines" then
     local item = machinesComponent(painter)
     if item then list[#list + 1] = item end
+  elseif S.page == "redstone" then
+    local item = redstonePageComponent(painter)
+    if item then list[#list + 1] = item end
   else
     list[#list + 1] = tabbarComponent(painter)
     if LAYOUT.control then list[#list + 1] = controlComponent(painter) end
