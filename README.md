@@ -19,6 +19,8 @@ installer.lua
 安装器会下载**入口 + 分段**（`/home/BacterialVat.lua` 和 `/home/bv/*.lua`，共 12 个文件），
 旧文件自动备份成 `.bak`，装完可以直接启动。下载内容会做 Lua 语法检查，并在写入后回读校验；
 镜像可用于网络不稳定时的下载。
+每次启动时也会检查安装器自身更新；发现新版本后会先做 Lua 语法检查，暂存并回读验证，
+再备份旧安装器为 `installer.lua.bak`，替换后自动重启新版本并继续安装。`--dry` 只检查，不替换安装器。
 
 > 代码是按功能拆在 `bv/` 下的：入口会把这些分段按顺序拼起来再执行，等价于以前的一个大文件，
 > 但在游戏里编辑时每个文件只有两三百到六七百行，不至于卡死。**别单独改入口里的文件名顺序**。
@@ -28,6 +30,8 @@ installer.lua
 ```bash
 installer.lua --mirror
 ```
+
+现有旧版安装器首次启用自更新前，需要先按上方 `wget` 命令重新下载一次；之后每次启动都会自动检查更新。
 
 其他参数：
 
@@ -40,6 +44,7 @@ installer.lua --mirror
 | `/某个目录` | 装到指定目录（默认 `/home`） |
 
 > **升级**就是再跑一次安装器。**卸载**删掉 `/home/BacterialVat.lua`、`/home/bv/` 和 `/home/BacterialVat.cfg` 即可。
+> 安装器自身更新使用与程序相同的 GitHub 直连/镜像回退；如果自更新失败，会提示原因并继续尝试安装程序。
 
 ### 没有因特网卡 / 服务器禁网
 
@@ -217,7 +222,8 @@ v2.2 起已修（退出会清屏还原颜色）。旧版手动敲 `clear`。
    local BRANCH = "main"
    ```
 4. 「一键安装」命令已填写本仓库地址；fork 后请换成你的 GitHub 用户名
-5. 在游戏里验证：
+5. 修改安装器时递增 `installer.lua` 顶部的 `INSTALLER_VERSION`，已启用自更新的安装器才会识别并获取更新
+6. 在游戏里验证：
    ```bash
    wget -f https://raw.githubusercontent.com/walksQAQ/gtnh-bacterial-vat/main/installer.lua installer.lua
    installer.lua --dry     # 先只校验

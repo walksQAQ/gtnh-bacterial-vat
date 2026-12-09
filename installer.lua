@@ -8,12 +8,13 @@
 --  参数：
 --      --mirror    优先走镜像（raw.githubusercontent 连不上时）
 --      --run       装完直接启动
---      --dry       只下载和校验，不写入
+--      --dry       只下载和校验，不写入（也不替换安装器）
 --      --force     远端比本地旧也照样覆盖
 --      /某个目录   安装到指定目录（默认 /home）
 --
 --  说明：
---      · 重复运行就是升级，旧文件会备份成 *.bak（入口和 bv/ 下每个分段）
+--      · 启动时检查并自更新；旧安装器备份成 installer.lua.bak
+--      · 重复运行就是升级，旧程序文件会备份成 *.bak（入口和 bv/ 下每个分段）
 --      · 装的是 12 个文件：入口 BacterialVat.lua + bv/ 下 11 个分段
 --      · 没改过下面的 USER/REPO 也能用，运行时会让你输入「用户名/仓库名」
 --=============================================================================
@@ -26,6 +27,7 @@ local shell      = require("shell")
 local USER   = "walksQAQ"
 local REPO   = "gtnh-bacterial-vat"
 local BRANCH = "main"
+local INSTALLER_VERSION = 1
 
 local FILE   = "BacterialVat.lua"
 local MIRROR = "https://github.xutongxin.me/"   -- 国内镜像前缀，直连失败时自动用
@@ -127,9 +129,130 @@ end
 local function writeFile(path, body)
   local file, err = io.open(path, "w")
   if not file then return false, "写不进去：" .. tostring(err) end
-  file:write(body)
-  file:close()
+  local okWrite, writeResult, writeErr = pcall(file.write, file, body)
+  local okClose, closeResult, closeErr = pcall(file.close, file)
+  if not okWrite or not writeResult then
+    return false, "写入失败：" .. tostring(writeErr or writeResult)
+  end
+  if not okClose or not closeResult then
+    return false, "关闭文件失败：" .. tostring(closeErr or closeResult)
+  end
   return true
+end
+
+local function readFile(path)
+  local file, err = io.open(path, "r")
+  if not file then return nil, err end
+  local okRead, body = pcall(file.read, file, "*a")
+  local okClose, closeResult = pcall(file.close, file)
+  if not okRead then return nil, body end
+  if not okClose or not closeResult then
+    return nil, "关闭文件失败：" .. tostring(closeResult)
+  end
+  return body
+end
+
+local function selfUpdatePath()
+  local info = debug.getinfo(1, "S")
+  local source = info and info.source
+  if source and source:sub(1, 1) == "@" then
+    return source:sub(2)
+  end
+
+  local okResolve, path = pcall(shell.resolve, "installer.lua")
+  if okResolve and path then return path end
+  return nil
+end
+
+local function selfUpdate(fetchFile)
+  local source, err = fetchFile("installer.lua")
+  if not source then
+    say("!!", "安装器自更新检查失败：" .. tostring(err or "下载失败"))
+    return false
+  end
+
+  local loadFn = loadstring or load
+  local chunk, compileErr = loadFn(source, "=installer.lua")
+  if not chunk then
+    say("!!", "远端安装器语法检查失败：" .. tostring(compileErr))
+    return false
+  end
+
+  local remoteVersion = tonumber(
+      source:match("local%s+INSTALLER_VERSION%s*=%s*(%d+)"))
+  if not remoteVersion then
+    say("!!", "远端安装器缺少有效的 INSTALLER_VERSION，跳过自更新")
+    return false
+  end
+  if remoteVersion <= INSTALLER_VERSION then
+    say("--", string.format("安装器已是最新版（版本 %d）", INSTALLER_VERSION))
+    return true
+  end
+
+  say("..", string.format("发现安装器更新：%d → %d",
+      INSTALLER_VERSION, remoteVersion))
+  if DRY then
+    say("ok", "--dry：有安装器更新，但不会替换或重启")
+    return true
+  end
+
+  local target = selfUpdatePath()
+  if not target or not filesystem.exists(target) then
+    say("!!", "无法确定当前安装器路径，跳过自更新")
+    return false
+  end
+
+  local oldBody, readErr = readFile(target)
+  if not oldBody then
+    say("!!", "无法读取当前安装器：" .. tostring(readErr))
+    return false
+  end
+
+  local staged = target .. ".update.tmp"
+  local backup = target .. ".bak"
+  local okStage, stageErr = writeFile(staged, source)
+  if not okStage then
+    pcall(filesystem.remove, staged)
+    say("!!", "暂存新安装器失败：" .. tostring(stageErr))
+    return false
+  end
+  local stagedBody, stagedErr = readFile(staged)
+  if stagedBody ~= source then
+    pcall(filesystem.remove, staged)
+    say("!!", "暂存文件回读失败：" .. tostring(stagedErr or "内容不一致"))
+    return false
+  end
+
+  local okBackup, backupErr = writeFile(backup, oldBody)
+  local backupBody = okBackup and readFile(backup) or nil
+  if not okBackup or backupBody ~= oldBody then
+    pcall(filesystem.remove, staged)
+    say("!!", "备份当前安装器失败：" .. tostring(backupErr or "内容不一致"))
+    return false
+  end
+
+  local okReplace, replaceErr = writeFile(target, stagedBody)
+  local replacedBody = okReplace and readFile(target) or nil
+  if not okReplace or replacedBody ~= source then
+    local okRestore, restoreErr = writeFile(target, oldBody)
+    pcall(filesystem.remove, staged)
+    say("!!", "替换安装器失败：" .. tostring(replaceErr or "写后回读不一致"))
+    if not okRestore then
+      say("!!", "旧安装器自动恢复失败；备份仍保留在 " .. backup ..
+          "：" .. tostring(restoreErr))
+    end
+    return false
+  end
+
+  pcall(filesystem.remove, staged)
+  say("ok", "安装器已更新，正在用新版本重新启动并继续安装")
+  local unpackArgs = table.unpack or unpack
+  local okLaunch, launchErr = pcall(shell.execute, target, unpackArgs(ARGS))
+  if not okLaunch then
+    say("!!", "启动新版安装器失败，请手动运行 " .. target ..
+        "：" .. tostring(launchErr))
+  end
+  return true, true
 end
 
 --- 从一段源码里抠出版本号，再换成可比较的数字（v2.10-gui → 2010）
@@ -214,6 +337,12 @@ local function main()
       lastError = err
     end
     return nil, lastError
+  end
+
+  local updateOk, restarted = selfUpdate(fetchFile)
+  if restarted then return true end
+  if not updateOk then
+    say("..", "继续使用当前安装器安装程序")
   end
 
   -- 逐个下载并校验（先都拿到内存里，全都 OK 了才动磁盘）
