@@ -27,7 +27,7 @@ local shell      = require("shell")
 local USER   = "walksQAQ"
 local REPO   = "gtnh-bacterial-vat"
 local BRANCH = "main"
-local INSTALLER_VERSION = 2
+local INSTALLER_VERSION = 3
 
 local FILE   = "BacterialVat.lua"
 -- 国内镜像前缀：直连失败时自动按顺序尝试
@@ -217,16 +217,26 @@ local function pickTargetDir()
   return shell.getWorkingDirectory():gsub("//+", "/")
 end
 
+--- 写文件。
+--- 注意：OpenOS 的 `file:close()` 成功时返回 nil（底层 `filesystem.close` 返回 null），
+--- 所以不能拿「关闭有返回值」当成功条件，只有 Lua 标准的 `nil, 错误信息` 才算失败；
+--- 真正的成败由调用方回读文件比对内容来确认。
 local function writeFile(path, body)
   local file, err = io.open(path, "w")
   if not file then return false, "写不进去：" .. tostring(err) end
   local okWrite, writeResult, writeErr = pcall(file.write, file, body)
   local okClose, closeResult, closeErr = pcall(file.close, file)
-  if not okWrite or not writeResult then
-    return false, "写入失败：" .. tostring(writeErr or writeResult)
+  if not okWrite then
+    return false, "写入失败：" .. tostring(writeResult)
   end
-  if not okClose or not closeResult then
-    return false, "关闭文件失败：" .. tostring(closeErr or closeResult)
+  if writeResult == nil and writeErr ~= nil then
+    return false, "写入失败：" .. tostring(writeErr)
+  end
+  if not okClose then
+    return false, "关闭文件失败：" .. tostring(closeResult)
+  end
+  if closeResult == nil and closeErr ~= nil then
+    return false, "关闭文件失败：" .. tostring(closeErr)
   end
   return true
 end
@@ -234,10 +244,11 @@ end
 local function readFile(path)
   local file, err = io.open(path, "r")
   if not file then return nil, err end
-  local okRead, body = pcall(file.read, file, "*a")
-  local okClose, closeResult = pcall(file.close, file)
-  if not okRead then return nil, body end
-  if not okClose or not closeResult then
+  local okRead, body, readErr = pcall(file.read, file, "*a")
+  local okClose, closeResult, closeErr = pcall(file.close, file)
+  if not okRead then return nil, tostring(body) end
+  if body == nil and readErr ~= nil then return nil, tostring(readErr) end
+  if not okClose then
     return nil, "关闭文件失败：" .. tostring(closeResult)
   end
   return body
