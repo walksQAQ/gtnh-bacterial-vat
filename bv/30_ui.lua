@@ -104,6 +104,15 @@ local function stateText()
   return t("st_run"), "success"
 end
 
+--- 真正归本程序接管的机器数量：没有适配器时红石只能停转运，停不了机器
+local function managedMachineCount()
+  local count = 0
+  for _, proxy in ipairs(S.machines) do
+    if isManaged(proxy) then count = count + 1 end
+  end
+  return count
+end
+
 --- 当前选中的这台，真正决定它机器能不能开的红石端口（没绑定就是全局端口）
 local function activePortFor(tp)
   local key = tp and groupKeyOf(tp) or nil
@@ -121,10 +130,13 @@ local function redstoneText()
   local ports = S.rsPorts or {}
   if #ports == 0 then return t("rs_none"), "disabled" end
 
+  -- 没有接管的机器时，红石信号只能停转运、停不了机器，面板上直说
+  local suffix = (managedMachineCount() == 0) and (" · " .. t("rs_no_adapter")) or ""
+
   local tp = S.transposers[S.sel]
   local port, key = activePortFor(tp)
   if port then
-    local text = port.on and t("rs_on") or t("rs_off")
+    local text = (port.on and t("rs_on") or t("rs_off")) .. suffix
     if key then text = t("rs_group") .. " " .. text end
     return text, port.on and "success" or "danger"
   end
@@ -133,7 +145,8 @@ local function redstoneText()
   if key and S.groupPort[key] == nil then
     local global = globalPort()
     if global then
-      return (global.on and t("rs_on") or t("rs_off")), global.on and "success" or "danger"
+      return (global.on and t("rs_on") or t("rs_off")) .. suffix,
+          global.on and "success" or "danger"
     end
   end
 
@@ -183,7 +196,7 @@ local function tabbarComponent(p)
       end
     end
 
-    local hint = t("hint_tabs")
+    local hint = (S.page == "redstone") and t("hint_tabs_redstone") or t("hint_tabs")
     if x + p:measure(hint) + 3 <= box.w then
       p:textRight(2, 1, box.w - 2, hint, "muted", "menu")
     end
@@ -205,6 +218,7 @@ local function controlComponent(p)
     return table.concat({
       S.lang, box.w, box.h, S.running and "1" or "0",
       tostring(#(S.rsPorts or {})), st, rs, S.reserve_mode, tostring(S.sel),
+      tostring(managedMachineCount()),
       string.format("%.2f", S.target_pct), tostring(S.interval),
       tostring(intervalOf(tp)), tostring(tp and tp.recipe_out or false),
       tostring(hostProduction(tp) or false),
@@ -432,10 +446,58 @@ local function currentGroupKey()
   return tp and groupKeyOf(tp) or nil
 end
 
+--- 端口序号（按地址排序后的顺序，和页面上的 R1/R2 对应）
+local function portIndexByAddr(addr)
+  for index, port in ipairs(S.rsPorts or {}) do
+    if port.addr == addr then return index end
+  end
+  return nil
+end
+
+--- 地址能完整放下就显示完整，放不下再退成后 8 位
+local function portAddrText(addr, width)
+  if not addr then return "-" end
+  local text = tostring(addr)
+  if width and width >= #text + 2 then return text end
+  return shortAddr(text)
+end
+
+--- 这个端口现在被谁用了：分组名 / 全局 / 空闲
+local function portUsageText(addr)
+  local keys = {}
+  for key, bound in pairs(S.groupPort or {}) do
+    if bound == addr then keys[#keys + 1] = key end
+  end
+  if #keys > 0 then
+    table.sort(keys)
+    return table.concat(keys, "/")
+  end
+  local global = globalPort()
+  if global and global.addr == addr then return t("rs_page_use_global") end
+  return t("rs_page_use_free")
+end
+
+--- 大屏一端口一行；小屏压成一行图例
+local function visiblePortCount(box)
+  local ports = S.rsPorts or {}
+  if #ports == 0 or box.h < 14 then return 0 end
+  return math.min(#ports, math.max(1, box.h - 12))
+end
+
+local function redstoneLegendRows()
+  local box = LAYOUT.page
+  if not box then return 0 end
+  local ports = S.rsPorts or {}
+  if #ports == 0 or box.h < 14 then return 1 end
+  local shown = visiblePortCount(box)
+  return 1 + shown + ((#ports > shown) and 1 or 0)
+end
+
 local function redstoneRowCapacity()
   local box = LAYOUT.page
   if not box then return 1 end
-  return math.max(1, box.h - 6)
+  -- 全局 1 + 端口图例 + 说明 1 + 空行 1，底部再留 1 行提示
+  return math.max(1, box.h - 6 - redstoneLegendRows())
 end
 
 local function selectRedstoneGroup(index)
@@ -463,7 +525,33 @@ local function portTagFor(key)
   return ""
 end
 
---- 红石设置页中切换当前分组的专属端口；nil 表示跟随全局
+--- 给分组绑端口：index=0/nil 表示跟随全局，否则绑 R<index>
+local function setGroupPort(entry, index)
+  if not entry then return end
+  local ports = S.rsPorts or {}
+  if index and index ~= 0 and not ports[index] then
+    say(tf("log_group_port_missing", index, #ports))
+    return
+  end
+
+  local old = S.groupPort[entry.key]
+  if not index or index == 0 then
+    S.groupPort[entry.key] = nil
+    say(tf("log_group_port_follow", entry.key))
+  else
+    local port = ports[index]
+    S.groupPort[entry.key] = port.addr
+    say(tf("log_group_port_set", entry.key, index, shortAddr(port.addr)))
+  end
+
+  if old ~= S.groupPort[entry.key] then
+    saveConfig()
+    applyMachines(isActive())
+  end
+  S.dirty = true
+end
+
+--- 红石设置页中切换当前分组的专属端口（跟随全局 → R1…Rn → 跟随全局）
 local function cycleGroupPort(delta)
   local groups = groupSummary()
   local entry = groups[S.rsGroupSel]
@@ -479,15 +567,18 @@ local function cycleGroupPort(delta)
     end
   end
 
-  local nextIndex = (current + delta) % (#ports + 1)
-  if nextIndex == 0 then
-    S.groupPort[entry.key] = nil
-  else
-    S.groupPort[entry.key] = ports[nextIndex].addr
+  setGroupPort(entry, (current + delta) % (#ports + 1))
+end
+
+--- 数字键直接绑：1-9 = R1..R9，0 = 跟随全局
+local function bindGroupPortByNumber(number)
+  local groups = groupSummary()
+  local entry = groups[S.rsGroupSel]
+  if not entry then
+    say(t("rs_page_no_groups"))
+    return
   end
-  saveConfig()
-  applyMachines(isActive())
-  S.dirty = true
+  setGroupPort(entry, number)
 end
 
 local function groupPortText(key)
@@ -496,7 +587,7 @@ local function groupPortText(key)
   if addr then
     for index, port in ipairs(ports) do
       if port.addr == addr then
-        return string.format("R%d · %s", index,
+        return string.format("R%d %s · %s", index, shortAddr(port.addr),
             port.on and t("rs_on") or t("rs_off"))
       end
     end
@@ -507,8 +598,8 @@ local function groupPortText(key)
   if not global then return t("rs_page_follow") .. " · " .. t("rs_page_none") end
   for index, port in ipairs(ports) do
     if port.addr == global.addr then
-      return string.format("%s · R%d · %s", t("rs_page_follow"), index,
-          port.on and t("rs_on") or t("rs_off"))
+      return string.format("%s R%d %s · %s", t("rs_page_follow"), index,
+          shortAddr(port.addr), port.on and t("rs_on") or t("rs_off"))
     end
   end
   return t("rs_page_follow") .. " · " .. t("rs_page_none")
@@ -523,6 +614,11 @@ local function redstonePageComponent(p)
     local parts = { S.lang, box.w, box.h, tostring(S.rsGroupSel), tostring(S.rsGroupTop) }
     local global = globalPort()
     parts[#parts + 1] = global and (tostring(global.addr) .. tostring(global.on)) or "-"
+    for index, port in ipairs(S.rsPorts or {}) do
+      parts[#parts + 1] = table.concat({
+        index, tostring(port.addr), tostring(port.on),
+      }, "\x1e")
+    end
     for _, entry in ipairs(groups) do
       parts[#parts + 1] = table.concat({
         entry.key, tostring(entry.count), tostring(groupEnabled(entry.key)),
@@ -533,28 +629,66 @@ local function redstonePageComponent(p)
   end
 
   local function draw(ctx)
-    p:panel(box, t("rs_page_title"))
+    local ports = S.rsPorts or {}
+    local groups = groupSummary()
+    -- 端口/分组数量变了要重铺边框，否则被删掉的那行会留在屏幕上
+    p:panel(box, t("rs_page_title"), tostring(#ports) .. ":" .. tostring(#groups))
     local innerX = box.x + 2
     local innerW = box.w - 4
     local global = globalPort()
+
+    local y = box.y + 1
     local globalText = t("rs_page_none")
     if global then
-      for index, port in ipairs(S.rsPorts or {}) do
-        if port.addr == global.addr then
-          globalText = string.format("R%d · %s", index,
-              port.on and t("rs_on") or t("rs_off"))
-          break
+      local index = portIndexByAddr(global.addr)
+      globalText = string.format("R%s %s · %s",
+          index and tostring(index) or "?",
+          portAddrText(global.addr, innerW - 24),
+          global.on and t("rs_on") or t("rs_off"))
+    end
+    p:text(innerX, y, t("rs_page_global") .. ": " .. globalText,
+        "accent", "surface", innerW)
+    y = y + 1
+
+    if #ports == 0 then
+      p:text(innerX, y, t("rs_page_no_ports"), "warning", "surface", innerW)
+      y = y + 1
+    else
+      local shown = visiblePortCount(box)
+      if shown == 0 then
+        -- 小屏：把所有端口压成一行，至少还能看到地址后 8 位
+        local legend = {}
+        for index, port in ipairs(ports) do
+          legend[#legend + 1] = string.format("R%d=%s", index, shortAddr(port.addr))
+        end
+        p:text(innerX, y, tf("rs_page_ports_short", #ports) .. " "
+            .. table.concat(legend, " "), "muted", "surface", innerW)
+        y = y + 1
+      else
+        p:text(innerX, y, tf("rs_page_ports", #ports), "muted", "surface", innerW)
+        y = y + 1
+        for index = 1, shown do
+          local port = ports[index]
+          local label = string.format("R%d  %s  %s  %s",
+              index, portAddrText(port.addr, innerW - 20),
+              port.on and t("rs_on") or t("rs_off"),
+              portUsageText(port.addr))
+          p:text(innerX, y, label, port.on and "text" or "disabled", "surface", innerW)
+          y = y + 1
+        end
+        if #ports > shown then
+          p:text(innerX, y, tf("rs_page_ports_more", #ports - shown),
+              "muted", "surface", innerW)
+          y = y + 1
         end
       end
     end
-    p:text(innerX, box.y + 1,
-        t("rs_page_global") .. ": " .. globalText, "accent", "surface", innerW)
-    if #(S.rsPorts or {}) == 0 then
-      p:text(innerX, box.y + 2, t("rs_page_no_ports"), "warning", "surface", innerW)
-    end
 
-    local groups = groupSummary()
-    local rowsY = box.y + 4
+    p:text(innerX, y, t("rs_page_note"), "muted", "surface", innerW)
+    y = y + 1
+    y = y + 1
+
+    local rowsY = y
     local capacity = redstoneRowCapacity()
     S.rsGroupSel = clamp(S.rsGroupSel, 1, math.max(1, #groups))
     S.rsGroupTop = clamp(S.rsGroupTop, 1, math.max(1, #groups - capacity + 1))
@@ -591,12 +725,16 @@ end
 
 --- 一行要画成什么样（内容指纹）：只有显示文本变了才重画这一行
 local function rowKey(tp, selected, cols, y, seq)
-  local pct = (tp.cap > 0) and (tp.amount / tp.cap * 100) or 0
+  local ratio = (tp.cap > 0) and (tp.amount / tp.cap) or 0
+  local pct = ratio * 100
   return table.concat({
     tostring(seq), tostring(y), tostring(selected),
     tostring(cols.fluid), tostring(cols.thr),
     tp.addr, compact(tp.amount), compact(tp.cap),
     string.format("%.1f", pct),
+    -- 液位条的宽度和颜色也要进指纹：占比文字没变、条形却该变的情况不少
+    tostring(math.floor(cols.bar * ratio)), fillRole(tp),
+    string.format("%.2f", S.target_pct),
     (tp.last > 0) and compact(tp.last) or "-",
     tostring(tp.stalled or false), tostring(tp.netFull or false),
     tp.label or "",
@@ -621,7 +759,15 @@ local function vatsComponent(p)
   S.top = clamp(S.top, 1, math.max(1, #view - rowCount + 1))
 
   local function fingerprint()
-    local parts = { S.lang, box.w, box.h, S.top, S.sel, tostring(S.groupFilter) }
+    local parts = { S.lang, box.w, box.h, S.top, S.sel, tostring(S.groupFilter),
+        string.format("%.2f", S.target_pct) }
+    -- 分组条上的开关和端口标记也算显示内容（T 切换后要立刻重画）
+    for _, entry in ipairs(groupSummary()) do
+      parts[#parts + 1] = table.concat({
+        entry.key, tostring(entry.count), tostring(groupEnabled(entry.key)),
+        portTagFor(entry.key),
+      }, "\x1e")
+    end
     for pos = 1, math.min(#view, rowCount) do
       local index = view[S.top + pos - 1]
       if not index then break end
@@ -639,7 +785,8 @@ local function vatsComponent(p)
     else
       title = string.format("%s  (%d)", t("p_vats"), #S.transposers)
     end
-    if p:panel(box, title, #view .. ":" .. S.top) then
+    local groups = groupSummary()
+    if p:panel(box, title, #view .. ":" .. S.top .. ":" .. #groups) then
       -- 边框重铺过，说明整块被清掉了，行缓存作废
       VROW_SEQ = VROW_SEQ + 1
       ROW_CACHE = {}
@@ -649,7 +796,6 @@ local function vatsComponent(p)
     local y = box.y + 1
 
     -- 分组条：每组的开关状态，点一下就是开/关
-    local groups = groupSummary()
     if #groups >= 2 and box.h >= 9 then
       local x = innerX
       local limit = box.x + box.w - 3
@@ -716,7 +862,12 @@ local function vatsComponent(p)
       if ROW_CACHE[index] ~= key then
         ROW_CACHE[index] = key
         local bg = selected and "cellSelected" or "surface"
-        if selected then p:fill(rect(innerX - 1, y, innerW + 2, 1), bg) end
+        local bar = BAR_CACHE[index]
+        -- 选中/取消选中会整行重铺底色，液位条也被盖住，必须整条重画
+        local selectionWiped = selected or (bar ~= nil and bar.selected ~= selected)
+        if selectionWiped then
+          p:fill(rect(innerX - 1, y, innerW + 2, 1), bg)
+        end
 
         p:text(innerX, y, string.format("%2d", index), selected and "accent" or "muted", bg, cols.no)
         if cols.addr > 0 then
@@ -727,26 +878,29 @@ local function vatsComponent(p)
         end
 
         local ratio = (tp.cap > 0) and (tp.amount / tp.cap) or 0
-        local bar = BAR_CACHE[index]
-        if not bar or bar.epoch ~= VROW_SEQ or bar.y ~= y or bar.width ~= cols.bar then
-          bar = { epoch = VROW_SEQ, y = y, width = cols.bar }
+        local role = fillRole(tp)
+        if not bar or bar.epoch ~= VROW_SEQ or bar.y ~= y
+            or bar.width ~= cols.bar or bar.selected ~= selected
+            or selectionWiped then
+          bar = { epoch = VROW_SEQ, y = y, width = cols.bar, selected = selected }
           BAR_CACHE[index] = bar
         end
-        bar.filled = p:barDelta(rect(xBar, y, cols.bar, 1), ratio,
-            fillRole(tp), "barTrack", bar.filled)
+        bar.filled, bar.ink = p:barDelta(rect(xBar, y, cols.bar, 1), ratio,
+            role, "barTrack", bar.filled, bar.ink)
 
         -- 阈值刻度：目标% 在条上的位置
         local mark = math.floor(S.target_pct / 100 * cols.bar + 0.5)
         if mark > 0 and mark < cols.bar then
-          local filled = math.floor(cols.bar * ratio)
+          -- 条形是“不记账”画的，可能已经盖掉了这格；清掉重绘缓存再画刻度
+          p:invalidateCell(xBar + mark - 1, y)
           p:text(xBar + mark - 1, y, "│", "barMark",
-              mark <= filled and fillRole(tp) or "barTrack")
+              mark <= bar.filled and role or "barTrack")
         end
 
         local pctText = string.format("%5.1f%%", ratio * 100)
         local stopped = tp.stalled or tp.netFull
         if stopped then pctText = pctText .. "!" end
-        p:text(xPct, y, pctText, stopped and "danger" or fillRole(tp), bg, cols.pct)
+        p:text(xPct, y, pctText, stopped and "danger" or role, bg, cols.pct)
         p:text(xAmt, y, compact(tp.amount) .. "/" .. compact(tp.cap), "text", bg, cols.amt)
         if cols.thr > 0 then
           p:text(xThr, y, compact(tp.threshold), "muted", bg, cols.thr)

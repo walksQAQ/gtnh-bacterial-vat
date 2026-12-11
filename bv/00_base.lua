@@ -267,13 +267,14 @@ end
 
 --- 增量进度条：只补画变化的那一段，条没变就什么都不发
 --- prevFilled 为 nil 表示这段是新画的，整条重来
-function Painter:barDelta(box, ratio, fillRole, trackRole, prevFilled)
+--- prevInk 是上次的颜色：长度没变但颜色变了（绿→橙→红）也得整条重画
+function Painter:barDelta(box, ratio, fillRole, trackRole, prevFilled, prevInk)
   ratio = math.max(0, math.min(1, tonumber(ratio) or 0))
   local filled = math.floor(box.w * ratio)
   local track = trackRole or "barTrack"
   local ink = fillRole or "barOk"
 
-  if prevFilled == nil then
+  if prevFilled == nil or (prevInk ~= nil and prevInk ~= ink) then
     self:fillQuiet(box, track)
     if filled > 0 then
       self:fillQuiet({ x = box.x, y = box.y, w = filled, h = box.h }, ink)
@@ -284,7 +285,12 @@ function Painter:barDelta(box, ratio, fillRole, trackRole, prevFilled)
     self:fillQuiet({ x = box.x + filled, y = box.y, w = prevFilled - filled, h = box.h }, track)
   end
 
-  return filled
+  return filled, ink
+end
+
+--- 条形是「不记账」画的，画到文字格上时要把那格的重绘缓存清掉
+function Painter:invalidateCell(x, y)
+  self.drawn[y * 8192 + x] = nil
 end
 
 function Painter:button(box, text, active, disabled, fgRole, bgRole)

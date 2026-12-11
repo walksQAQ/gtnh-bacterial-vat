@@ -204,6 +204,7 @@ local function action(name)
     if isActive() then moveFluid(nil) end
   elseif name == "rescan" then
     detect()
+    setupRedstone()
     if isActive() then applyMachines(true) end
     relayout(W, H)
   elseif name == "clear" then
@@ -389,6 +390,12 @@ local function onKey(code, ch)
   -- 编辑中先交给 editKey（数字键要进输入框）
   if S.edit then
     editKey(code, ch)
+    return
+  end
+
+  -- 红石组页：数字键直接给选中分组绑端口（0 = 跟随全局）
+  if S.page == "redstone" and ch and ch:match("^%d$") then
+    bindGroupPortByNumber(tonumber(ch))
     return
   end
 
@@ -599,6 +606,12 @@ local function main()
       break
     elseif name == "component_added" or name == "component_unavailable"
         or name == "component_available" then
+      -- 红石端口可能刚接上 / 被拆掉，重扫一下；端口没变就别动机器
+      local before = redstoneSignature()
+      setupRedstone(true)
+      if redstoneSignature() ~= before then
+        applyMachines(isActive())
+      end
       S.dirty = true
     end
 

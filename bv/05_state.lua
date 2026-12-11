@@ -2,7 +2,7 @@
 --=============================================================================
 local CFG_PATH = "/home/BacterialVat.cfg"
 local RESERVE_PER = 1001            -- 半满时配方产出倍率上限
-local VERSION = "v2.13-gui"
+local VERSION = "v2.14-gui"
 
 local S = {
   -- 业务参数
@@ -74,6 +74,7 @@ local DICT = {
     tab_redstone = "红石组",
     tab_help     = "帮助",
     hint_tabs    = "1-5 切页 · X 返回 · Q 退出",
+    hint_tabs_redstone = "1-9 绑端口 · 0 跟随全局 · [ ] 翻页 · X 返回 · Q 退出",
     rs_page_title = "分组红石端口",
     rs_page_global = "全局端口",
     rs_page_none = "未连接",
@@ -81,7 +82,16 @@ local DICT = {
     rs_page_missing = "已分配端口未连接",
     rs_page_no_groups = "没有可配置的分组",
     rs_page_no_ports = "未检测到红石 I/O 端口",
-    rs_page_hint = "↑↓ 选择分组 · ←→ 切换端口（跟随全局 → R1…Rn → 跟随全局）",
+    rs_page_ports = "端口地址（共 %d 个，R1..Rn 按地址排序）",
+    rs_page_ports_short = "端口 %d 个:",
+    rs_page_ports_more = "… 还有 %d 个端口",
+    rs_page_use_global = "全局",
+    rs_page_use_free = "空闲",
+    rs_page_note = "红石口只读输入；机器启停靠 gt_machine 适配器 setWorkAllowed，端口本身不输出红石",
+    rs_page_hint = "↑↓ 选组 · ←→ 换端口 · 数字键 1-9 直接绑 RN · 0 跟随全局",
+    log_group_port_set = "红石组 %s → R%d %s",
+    log_group_port_follow = "红石组 %s → 跟随全局",
+    log_group_port_missing = "没有 R%d 端口（一共 %d 个）",
 
     p_control    = "控制面板",
     p_vats       = "输出仓列表",
@@ -107,6 +117,7 @@ local DICT = {
     rs_on        = "有信号",
     rs_off       = "无信号",
     rs_none      = "未连接",
+    rs_no_adapter = "仅转运",
 
     btn_pause    = "暂停转运",
     btn_resume   = "继续转运",
@@ -252,6 +263,7 @@ local DICT = {
     tab_redstone = "RS groups",
     tab_help     = "Help",
     hint_tabs    = "1-5 pages - X back - Q quit",
+    hint_tabs_redstone = "1-9 bind port - 0 follow global - [ ] page - X back - Q quit",
     rs_page_title = "Group redstone ports",
     rs_page_global = "Global port",
     rs_page_none = "none",
@@ -259,7 +271,16 @@ local DICT = {
     rs_page_missing = "assigned port not connected",
     rs_page_no_groups = "no groups to configure",
     rs_page_no_ports = "no redstone I/O ports detected",
-    rs_page_hint = "up/down select group - left/right cycle port (global -> R1…Rn -> global)",
+    rs_page_ports = "port addresses (%d total, R1..Rn by address)",
+    rs_page_ports_short = "%d ports:",
+    rs_page_ports_more = "... %d more ports",
+    rs_page_use_global = "global",
+    rs_page_use_free = "free",
+    rs_page_note = "RS port is input only; machines are gated by the gt_machine adapter (setWorkAllowed), not by redstone output",
+    rs_page_hint = "up/down group - left/right port - keys 1-9 bind RN - 0 follow global",
+    log_group_port_set = "RS group \"%s\" -> R%d %s (%s)",
+    log_group_port_follow = "RS group \"%s\" -> follow global",
+    log_group_port_missing = "no R%d port (%d total)",
 
     p_control    = "Control",
     p_vats       = "Output hatches",
@@ -285,6 +306,7 @@ local DICT = {
     rs_on        = "on",
     rs_off       = "off",
     rs_none      = "none",
+    rs_no_adapter = "transfer only",
 
     btn_pause    = "Pause",
     btn_resume   = "Resume",

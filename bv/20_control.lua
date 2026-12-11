@@ -508,7 +508,7 @@ function redstoneAllows(machineAddr)
   return true
 end
 
-local function setupRedstone()
+local function setupRedstone(quiet)
   S.rsPorts = {}
   for address in component.list("redstone") do
     local ok, proxy = pcall(component.proxy, address)
@@ -518,14 +518,23 @@ local function setupRedstone()
   end
   table.sort(S.rsPorts, function(a, b) return tostring(a.addr) < tostring(b.addr) end)
 
-  if #S.rsPorts == 0 then
-    say(t("log_noredstone"))
-  elseif #S.rsPorts == 1 then
-    say(t("log_redstone"))
-  else
-    say(tf("log_redstones", #S.rsPorts))
+  if not quiet then
+    if #S.rsPorts == 0 then
+      say(t("log_noredstone"))
+    elseif #S.rsPorts == 1 then
+      say(t("log_redstone"))
+    else
+      say(tf("log_redstones", #S.rsPorts))
+    end
   end
   readRedstone()
+end
+
+--- 端口地址列表的签名：组件增删后用它判断红石端口有没有真的变化
+local function redstoneSignature()
+  local parts = {}
+  for _, port in ipairs(S.rsPorts or {}) do parts[#parts + 1] = port.addr end
+  return table.concat(parts, ",")
 end
 
 --=============================================================================
