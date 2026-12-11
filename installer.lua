@@ -6,7 +6,7 @@
 --      installer.lua
 --
 --  参数：
---      --mirror    优先走镜像（raw.githubusercontent 连不上时）
+--      --mirror    优先走镜像（默认从直连开始，连不上会自动换镜像）
 --      --run       装完直接启动
 --      --dry       只下载和校验，不写入（也不替换安装器）
 --      --force     远端比本地旧也照样覆盖
@@ -27,10 +27,13 @@ local shell      = require("shell")
 local USER   = "walksQAQ"
 local REPO   = "gtnh-bacterial-vat"
 local BRANCH = "main"
-local INSTALLER_VERSION = 1
+local INSTALLER_VERSION = 2
 
 local FILE   = "BacterialVat.lua"
-local MIRROR = "https://github.xutongxin.me/"   -- 国内镜像前缀，直连失败时自动用
+-- 国内镜像前缀：直连失败时自动按顺序尝试
+local MIRROR  = "https://github.xutongxin.me/"
+local GHPROXY = "https://gh-proxy.com/"
+local JSDELIVR = "https://cdn.jsdelivr.net/gh/%s/%s@%s/%s"
 
 local ARGS = { ... }
 local PREFER_MIRROR, AUTO_RUN, DRY, FORCE = false, false, false, false
@@ -62,8 +65,9 @@ local function httpGet(url)
   local ok, internet = pcall(require, "internet")
   if not ok or not internet then return nil, "取不到 internet 库" end
 
-  local okReq, handle = pcall(internet.request, url)
-  if not okReq or not handle then return nil, "请求失败" end
+  local okReq, handle, requestErr = pcall(internet.request, url)
+  if not okReq then return nil, tostring(handle) end
+  if not handle then return nil, tostring(requestErr or "请求失败") end
 
   local okCode, code, message = pcall(handle.response)
   if okCode and type(code) == "number" and code ~= 200 then
@@ -83,16 +87,103 @@ end
 
 --- 备用通道：直接调 wget（某些环境下 internet 库行为不一致）
 local function wgetGet(url, tempPath)
+  pcall(filesystem.remove, tempPath)
   local ok, _ = pcall(shell.execute, "wget -f " .. url .. " " .. tempPath)
   if not ok or not filesystem.exists(tempPath) then
-    filesystem.remove(tempPath)
+    pcall(filesystem.remove, tempPath)
     return nil, "wget 失败"
   end
   local file = io.open(tempPath, "r")
   local body = file and file:read("*a") or nil
   if file then file:close() end
-  filesystem.remove(tempPath)
+  pcall(filesystem.remove, tempPath)
   return body
+end
+
+--- 下载通道：直连 + 若干镜像。
+--- 记住上次成功的通道，后面的文件直接走它，避免每个文件都重等一遍直连超时；
+--- HTTP 通道全试过之后才用 wget 兜底（走的是同一个因特网组件，聊胜于无）。
+local function makeFetcher(cwd)
+  local rawBase = string.format(
+      "https://raw.githubusercontent.com/%s/%s/%s/", USER, REPO, BRANCH)
+
+  local channels = {}
+  local function addDirect()
+    channels[#channels + 1] = {
+      label = "直连",
+      url = function(rel) return rawBase .. rel end,
+    }
+  end
+  local function addMirrors()
+    channels[#channels + 1] = {
+      label = "xutongxin 镜像",
+      url = function(rel) return MIRROR .. rawBase .. rel end,
+    }
+    channels[#channels + 1] = {
+      label = "gh-proxy 镜像",
+      url = function(rel) return GHPROXY .. rawBase .. rel end,
+    }
+    channels[#channels + 1] = {
+      label = "jsDelivr 镜像",
+      url = function(rel)
+        return string.format(JSDELIVR, USER, REPO, BRANCH, rel)
+      end,
+    }
+  end
+  if PREFER_MIRROR then
+    addMirrors()
+    addDirect()
+  else
+    addDirect()
+    addMirrors()
+  end
+
+  local preferred = 1
+  local function channelOrder()
+    local list = {}
+    for step = 0, #channels - 1 do
+      list[#list + 1] = (preferred + step - 1) % #channels + 1
+    end
+    return list
+  end
+
+  local function fetchFile(rel)
+    local primary, lastError
+    for _, index in ipairs(channelOrder()) do
+      local channel = channels[index]
+      local text, err = httpGet(channel.url(rel))
+      if text and text ~= "" then
+        if index ~= preferred then
+          preferred = index
+          say("--", string.format("改用%s下载", channel.label))
+        end
+        return text
+      end
+      lastError = string.format("%s：%s", channel.label,
+          tostring(err or "失败"))
+      primary = primary or lastError
+    end
+
+    say("..", "所有通道都连不上，改用 wget 备用通道再试")
+    local tempPath = cwd .. "/.bv_download.tmp"
+    for _, index in ipairs(channelOrder()) do
+      local channel = channels[index]
+      local text, err = wgetGet(channel.url(rel), tempPath)
+      if text and text ~= "" then
+        preferred = index
+        return text
+      end
+      lastError = string.format("%s（wget）：%s", channel.label,
+          tostring(err or "失败"))
+    end
+    -- 报最能说明问题的那个（首选通道）错误
+    if primary then
+      return nil, primary .. "（其余通道和 wget 也都失败）"
+    end
+    return nil, lastError
+  end
+
+  return fetchFile
 end
 
 ------------------------------------------------------------------------- 校验
@@ -302,8 +393,6 @@ local function main()
     return false
   end
 
-  local base = string.format("https://raw.githubusercontent.com/%s/%s/%s/",
-      USER, REPO, BRANCH)
   -- 分段清单：顺序必须和 BacterialVat.lua 里的 PARTS 一致
   local PARTS = {
     "bv/00_base.lua", "bv/05_state.lua", "bv/10_device.lua",
@@ -312,32 +401,7 @@ local function main()
     "bv/40_app.lua", "bv/45_start.lua",
   }
 
-  local function fetchFile(rel)
-    local urls = {}
-    if PREFER_MIRROR then
-      urls[#urls + 1] = { label = "镜像", url = MIRROR .. base .. rel }
-      urls[#urls + 1] = { label = "直连", url = base .. rel }
-    else
-      urls[#urls + 1] = { label = "直连", url = base .. rel }
-      urls[#urls + 1] = { label = "镜像", url = MIRROR .. base .. rel }
-    end
-
-    local lastError
-    for _, item in ipairs(urls) do
-      local text, err = httpGet(item.url)
-      if not text then
-        local wgetText, wgetErr = wgetGet(item.url, cwd .. "/.bv_download.tmp")
-        if wgetText then
-          text = wgetText
-        else
-          err = tostring(err) .. " / " .. tostring(wgetErr)
-        end
-      end
-      if text and text ~= "" then return text end
-      lastError = err
-    end
-    return nil, lastError
-  end
+  local fetchFile = makeFetcher(cwd)
 
   local updateOk, restarted = selfUpdate(fetchFile)
   if restarted then return true end

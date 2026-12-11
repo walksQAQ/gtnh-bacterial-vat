@@ -52,6 +52,41 @@
 - 还没做完的、踩过的坑
 ````
 
+## 安装器多通道下载 · 2026-12-11 · ⏳ 待推送
+
+**一句话**：安装器不再对每个文件先撞一次直连再打一遍 wget，而是按通道顺序下载并记住可用的那个。
+
+**改了什么**
+- 之前每个文件都「直连失败 → 再用 wget 试直连」，控制台刷出一片红色 `HTTP request failed ... Connection reset`，下载也慢一倍。
+  现在先按顺序把 HTTP 通道试一遍（直连 → `github.xutongxin.me` → `gh-proxy.com` → jsDelivr），
+  wget 只在所有 HTTP 通道都失败后才兜底。
+- 记住上次成功的通道：连不上直连时只在第一个文件上失败一次，之后直接走镜像。
+- 新增 `gh-proxy.com` 和 jsDelivr 两个镜像，`github.xutongxin.me` 保留。
+- `internet.request` 的错误信息不再被吞掉，失败时能看到具体原因（如 `Connection reset`），而不是笼统的「请求失败」。
+- `INSTALLER_VERSION` 升到 2：已经装了旧安装器的玩家下次启动会自动更新到本版。
+
+**文件**
+- `installer.lua`：新增 `makeFetcher()` 通道选择器；`wgetGet` 不再对不存在的临时文件报错；`INSTALLER_VERSION = 2`。
+- `README.md`：镜像说明与参数表同步。
+
+**验证**
+- 用 Lua 运行时 + 模拟 OC 环境（`internet`/`filesystem`/`shell`/`component` 桩）跑了 5 个场景：
+  直连被 reset → 自动换 xutongxin；直连+镜像都被 reset → 换 gh-proxy；全部失败 → 一次 wget 兜底后报错退出；
+  直连正常 → 不换通道；`--mirror` → 从镜像开始。5 个场景均装出 12 个文件（失败场景 0 个）。
+- 未在 OpenComputers 实机验证。
+
+**建议提交信息**
+```text
+fix: 安装器按通道顺序下载并记住可用镜像，修掉逐个文件刷 wget 报错
+
+- HTTP 通道按直连 → xutongxin → gh-proxy → jsDelivr 顺序尝试，wget 只做最后兜底
+- 记住成功的通道，连不上直连时只失败一次，后续文件直接走镜像
+- 保留 internet.request 的错误信息；INSTALLER_VERSION 升到 2
+```
+
+**下一步 / 已知问题**
+- jsDelivr 对分支内容有缓存（约 12 小时），刚推的版本可能拿到旧的；它排在最后，只有别的通道都不通时才会用到。
+
 ## v2.14 · 2026-12-09 · ⏳ 待推送
 **一句话**：修正液位条/选中行的重绘残影，红石组页显示每块端口地址并支持数字键直接绑定。
 

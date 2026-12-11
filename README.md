@@ -25,10 +25,12 @@ installer.lua
 > 代码是按功能拆在 `bv/` 下的：入口会把这些分段按顺序拼起来再执行，等价于以前的一个大文件，
 > 但在游戏里编辑时每个文件只有两三百到六七百行，不至于卡死。**别单独改入口里的文件名顺序**。
 
-国内连不上 `raw.githubusercontent.com` 时：
+国内连不上 `raw.githubusercontent.com` 时不用加参数：安装器会按
+`直连 → github.xutongxin.me → gh-proxy.com → jsDelivr` 的顺序自动换通道，
+并记住能用的那个，后面的文件直接走它（不会每个文件都重等一遍直连超时）。
 
 ```bash
-installer.lua --mirror
+installer.lua --mirror      # 想强制从镜像开始也行
 ```
 
 现有旧版安装器首次启用自更新前，需要先按上方 `wget` 命令重新下载一次；之后每次启动都会自动检查更新。
@@ -37,7 +39,7 @@ installer.lua --mirror
 
 | 参数 | 作用 |
 |---|---|
-| `--mirror` | 优先走镜像 `github.xutongxin.me` |
+| `--mirror` | 优先走镜像（默认从直连开始，连不上会自动换镜像） |
 | `--run` | 装完直接启动，不询问 |
 | `--dry` | 只下载并做语法检查，不写文件 |
 | `--force` | 远端比已装旧时也强制覆盖 |
